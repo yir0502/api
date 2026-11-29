@@ -14,6 +14,7 @@ import sucursales from './routes/sucursales';
 import clientes from './routes/clientes';
 import pedidos from './routes/pedidos';
 import rastreo from './routes/rastreo';
+import servicios from './routes/servicios';
 
 const app = express();
 
@@ -81,6 +82,7 @@ app.use('/sucursales', sucursales);
 app.use('/clientes', clientes);
 app.use('/pedidos', pedidos);
 app.use('/rastreo', rastreo);
+app.use('/servicios', servicios);
 
 // Middleware Global de Errores (debe ir al final de todas las rutas)
 app.use(globalErrorHandler);

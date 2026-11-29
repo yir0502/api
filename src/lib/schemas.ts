@@ -70,3 +70,27 @@ export const ClienteSchema = z.object({
 export const ClienteUpdateSchema = z.object({
   body: ClienteSchema.shape.body.partial()
 });
+
+export const CategoriaServicioSchema = z.enum(['por_kilo', 'cobijas', 'calzado', 'otros']);
+
+export const TipoCobroServicioSchema = z.enum(['kg', 'pieza', 'par']);
+
+const ServicioBodySchema = z.object({
+  nombre: z.string().trim().min(1).max(80),
+  variante: z.string().trim().max(60).optional().nullable(),
+  categoria: CategoriaServicioSchema,
+  tipo_cobro: TipoCobroServicioSchema,
+  precio: z.number().min(0),
+  minimo_kg: z.number().positive().optional().nullable(),
+  icono: z.string().trim().min(1).max(40).optional(),
+  orden: z.number().int().min(0).optional(),
+  activo: z.boolean().optional(),
+});
+
+export const ServicioSchema = z.object({
+  body: ServicioBodySchema,
+});
+
+export const ServicioUpdateSchema = z.object({
+  body: ServicioBodySchema.partial(),
+});
