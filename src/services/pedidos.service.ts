@@ -4,6 +4,7 @@ import { escapeLike } from '../lib/validate';
 import { LealtadService } from './lealtad.service';
 import { MovimientosService } from './movimientos.service';
 import { EventoWhatsappPedido, WhatsappService } from './whatsapp.service';
+import { fechaCortaLocal, fechaISOLocal } from '../lib/fecha';
 
 export type MetodoPagoPedido = 'efectivo' | 'transferencia' | 'tarjeta' | 'mercado_pago' | 'otro';
 
@@ -484,6 +485,14 @@ export function calcularResumenPedidos(pedidos: ReadonlyArray<PedidoRecord>): Pe
 function extraerFechaISODia(valor: string | null | undefined): string | null {
   if (typeof valor !== 'string') return null;
   const limpio = valor.trim();
+  if (!limpio) return null;
+  if (FECHA_ISO_RE.test(limpio)) return limpio;
+
+  const ms = Date.parse(limpio);
+  if (Number.isFinite(ms)) {
+    return fechaISOLocal(new Date(ms));
+  }
+
   if (limpio.length < 10) return null;
   const prefijo = limpio.slice(0, 10);
   return FECHA_ISO_RE.test(prefijo) ? prefijo : null;
@@ -942,8 +951,8 @@ export class PedidosService {
     if (registrar_pago && anticipo > 0 && usuario_id) {
       const categoriaId = await this.resolverCategoriaIngresoDefault(org_id, categoria_ingreso_id);
       const now = new Date();
-      const fechaISO = now.toISOString().slice(0, 10);
-      const fechaCorta = now.toLocaleDateString('es-MX', { day: '2-digit', month: '2-digit' });
+      const fechaISO = fechaISOLocal(now);
+      const fechaCorta = fechaCortaLocal(now);
       const etiqueta = saldoPendiente === 0 ? 'Pago total' : 'Anticipo';
       const detalle = data.descripcion ? `(${data.descripcion})` : `(Folio: ${data.folio})`;
       const nota = `Pedido ${clienteData?.nombre || 'Cliente'} ${detalle}. ${etiqueta}: $${anticipo.toFixed(2)} (${fechaCorta})`;
@@ -1083,8 +1092,8 @@ export class PedidosService {
 
       const movsPrevios = await MovimientosService.listarMovimientos(org_id, { pedido_id: id, limit: 5 });
       const now = new Date();
-      const fechaISO = now.toISOString().slice(0, 10);
-      const fechaCorta = now.toLocaleDateString('es-MX', { day: '2-digit', month: '2-digit' });
+      const fechaISO = fechaISOLocal(now);
+      const fechaCorta = fechaCortaLocal(now);
       const detalle = data.descripcion ? `(${data.descripcion})` : `(Folio: ${data.folio})`;
       const baseNota = movsPrevios.length > 0 && movsPrevios[0].nota ? movsPrevios[0].nota : `Pedido ${clienteNombre} ${detalle}`;
       const etiqueta = saldoEsperado === 0 ? 'Liquidacion' : 'Abono';

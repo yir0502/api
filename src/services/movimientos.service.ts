@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '../lib/supabase';
+import { fechaISOLocal } from '../lib/fecha';
 
 export interface MovimientosFilter {
   desde?: unknown;
@@ -446,7 +447,7 @@ export class MovimientosService {
   static async crearMovimiento(org_id: string, usuario_id: string, body: MovimientoInput) {
     await this.validarRelaciones(org_id, body);
 
-    const payload = { ...body, org_id, usuario_id };
+    const payload = { ...body, fecha: body.fecha || fechaISOLocal(), org_id, usuario_id };
     const { data, error } = await supabaseAdmin
       .from('movimientos')
       .insert(payload)

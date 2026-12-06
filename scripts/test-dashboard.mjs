@@ -12,6 +12,7 @@ const supabaseMod = await import('../dist/lib/supabase.js');
 const dashboardServiceMod = await import('../dist/services/dashboard.service.js');
 const dashboardRouteMod = await import('../dist/routes/dashboard.js');
 const errorMod = await import('../dist/lib/error.js');
+const fechaMod = await import('../dist/lib/fecha.js');
 
 const supabaseAdmin = supabaseMod.supabaseAdmin ?? supabaseMod.default.supabaseAdmin;
 const supabaseAnon = supabaseMod.supabaseAnon ?? supabaseMod.default.supabaseAnon;
@@ -23,6 +24,9 @@ const normalizarLimitRecientes =
   dashboardServiceMod.normalizarLimitRecientes ?? dashboardServiceMod.default.normalizarLimitRecientes;
 const obtenerHoyLocalISO =
   dashboardServiceMod.obtenerHoyLocalISO ?? dashboardServiceMod.default.obtenerHoyLocalISO;
+const obtenerPrimerDiaMesLocalISO =
+  dashboardServiceMod.obtenerPrimerDiaMesLocalISO ?? dashboardServiceMod.default.obtenerPrimerDiaMesLocalISO;
+const restarDiasISO = fechaMod.restarDiasISO ?? fechaMod.default.restarDiasISO;
 const dashboardRouter = dashboardRouteMod.default?.default ?? dashboardRouteMod.default;
 const globalErrorHandler = errorMod.globalErrorHandler ?? errorMod.default.globalErrorHandler;
 
@@ -1258,13 +1262,13 @@ describe('DashboardService y ruta HTTP GET /dashboard', () => {
           .map((s) => [s.id, s.nombre])
       );
 
-      // Fechas ancladas al dia local actual para coincidir con mesDesde/mesHasta del handler HTTP.
+      // Fechas ancladas al dia local actual (TZ negocio MX) para coincidir con mesDesde/mesHasta del handler HTTP.
       const now = new Date();
       const todayISO = obtenerHoyLocalISO(now);
-      const mesDesdeISO = obtenerHoyLocalISO(new Date(now.getFullYear(), now.getMonth(), 1));
-      const prevMonthISO = obtenerHoyLocalISO(new Date(now.getFullYear(), now.getMonth(), 0));
-      const outOfRangeEarlyISO = obtenerHoyLocalISO(new Date(now.getFullYear(), now.getMonth(), -5));
-      const todayDay = now.getDate();
+      const mesDesdeISO = obtenerPrimerDiaMesLocalISO(now);
+      const prevMonthISO = restarDiasISO(mesDesdeISO, 1);
+      const outOfRangeEarlyISO = restarDiasISO(mesDesdeISO, 6);
+      const todayDay = Number(todayISO.slice(8, 10));
       const monthPrefix = todayISO.slice(0, 8);
 
       const sucAPrevRows = [];

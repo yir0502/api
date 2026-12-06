@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '../lib/supabase';
+import { fechaISOLocal, restarDiasISO } from '../lib/fecha';
 
 export const SUPABASE_BATCH_SIZE = 1000;
 
@@ -153,29 +154,19 @@ export function redondearDosDecimales(valor: number): number {
 }
 
 export function formatearFechaLocalISO(fecha: Date): string {
-  const anio = fecha.getFullYear();
-  const mes = String(fecha.getMonth() + 1).padStart(2, '0');
-  const dia = String(fecha.getDate()).padStart(2, '0');
-  return `${anio}-${mes}-${dia}`;
+  return fechaISOLocal(fecha);
 }
 
 export function obtenerHoyLocalISO(referencia: Date = new Date()): string {
-  return formatearFechaLocalISO(referencia);
+  return fechaISOLocal(referencia);
 }
 
 export function obtenerPrimerDiaMesLocalISO(referencia: Date = new Date()): string {
-  const anio = referencia.getFullYear();
-  const mes = String(referencia.getMonth() + 1).padStart(2, '0');
-  return `${anio}-${mes}-01`;
+  return `${fechaISOLocal(referencia).slice(0, 7)}-01`;
 }
 
 export function obtenerDesdePorDefectoISO(diasAtras = 29, referencia: Date = new Date()): string {
-  const fecha = new Date(
-    referencia.getFullYear(),
-    referencia.getMonth(),
-    referencia.getDate() - diasAtras
-  );
-  return formatearFechaLocalISO(fecha);
+  return restarDiasISO(fechaISOLocal(referencia), diasAtras);
 }
 
 export function esFechaISOValida(valor: string): boolean {
