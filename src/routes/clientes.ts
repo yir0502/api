@@ -24,7 +24,15 @@ r.get('/stats', asyncHandler(async (req: AuthedRequest, res: any) => {
   res.json(stats);
 }));
 
-// --- 2.5. OBTENER CLIENTE POR ID ---
+// --- 2.5. HISTORIAL COMPLETO DEL CLIENTE ---
+r.get('/:id/historial', asyncHandler(async (req: AuthedRequest, res: any) => {
+  const org_id = req.org_id!;
+  const { id } = req.params;
+  const data = await ClientesService.obtenerHistorialCliente(id, org_id);
+  res.json(data);
+}));
+
+// --- 2.6. OBTENER CLIENTE POR ID ---
 r.get('/:id', asyncHandler(async (req: AuthedRequest, res: any) => {
   const org_id = req.org_id!;
   const { id } = req.params;

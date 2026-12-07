@@ -1,7 +1,7 @@
 import sharp from 'sharp';
 import { supabaseAdmin } from '../lib/supabase';
 import { escapeLike } from '../lib/validate';
-import { LealtadService } from './lealtad.service';
+import { LealtadService, esErrorColumnaOpcionalLealtad } from './lealtad.service';
 import { MovimientosService } from './movimientos.service';
 import { EventoWhatsappPedido, WhatsappService } from './whatsapp.service';
 import { fechaCortaLocal, fechaISOLocal } from '../lib/fecha';
@@ -33,6 +33,8 @@ export interface ActualizarPedidoInput {
   sucursal_id?: string | null;
   puntos_generados?: boolean;
   promo_canjeada?: boolean;
+  monedero_ganado?: number | null;
+  fecha_promo_canjeada?: string | null;
   fecha_entregado?: string;
   monto_cobrado?: number;
   metodo_pago?: MetodoPagoPedido | null;
@@ -914,19 +916,33 @@ export class PedidosService {
     }
 
     const hasDiscount = Boolean(pedidoFields.descuento_aplicado && Number(pedidoFields.descuento_aplicado) > 0);
-    const dataToInsert = {
+    const dataToInsert: Record<string, any> = {
       ...pedidoFields,
       org_id,
       folio,
       estado: 'recibido',
       promo_canjeada: hasDiscount ? true : (pedidoFields.promo_canjeada ?? false),
     };
+    if (hasDiscount) {
+      dataToInsert.fecha_promo_canjeada = new Date().toISOString();
+    }
 
-    const { data, error } = await supabaseAdmin
+    let { data, error } = await supabaseAdmin
       .from('pedidos')
       .insert(dataToInsert)
       .select()
       .single();
+
+    if (error && esErrorColumnaOpcionalLealtad(error)) {
+      const { fecha_promo_canjeada: _omit, monedero_ganado: _omit2, ...fallbackInsert } = dataToInsert;
+      const retry = await supabaseAdmin
+        .from('pedidos')
+        .insert(fallbackInsert)
+        .select()
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) throw error;
 
@@ -1034,6 +1050,7 @@ export class PedidosService {
       const reverted = await LealtadService.revertirCashbackEntrega(org_id, currentPedido.cliente_id);
       if (reverted) {
         dbUpdates.puntos_generados = false;
+        dbUpdates.monedero_ganado = 0;
       }
     }
 
@@ -1048,31 +1065,46 @@ export class PedidosService {
       await LealtadService.devolverAlMonedero(org_id, currentPedido.cliente_id, Number(currentPedido.descuento_aplicado));
       dbUpdates.promo_canjeada = false;
       dbUpdates.descuento_aplicado = 0;
+      dbUpdates.fecha_promo_canjeada = null;
     }
 
     if (nuevoEstado === 'entregado' && estadoAnterior !== 'entregado') {
       const nowIso = new Date().toISOString();
       dbUpdates.fecha_entregado = nowIso;
       if (currentPedido.cliente_id) {
-        const puntosGenerados = await LealtadService.otorgarCashbackEntrega(
+        const cashback = await LealtadService.otorgarCashbackEntrega(
           org_id,
           currentPedido.cliente_id,
           Boolean(currentPedido.puntos_generados),
           nowIso
         );
-        if (puntosGenerados) {
+        if (cashback.puntosGenerados) {
           dbUpdates.puntos_generados = true;
+          dbUpdates.monedero_ganado = cashback.monederoGanado;
         }
       }
     }
 
-    const { data, error } = await supabaseAdmin
+    let { data, error } = await supabaseAdmin
       .from('pedidos')
       .update(dbUpdates)
       .eq('id', id)
       .eq('org_id', org_id)
       .select()
       .single();
+
+    if (error && esErrorColumnaOpcionalLealtad(error)) {
+      const { monedero_ganado: _m, fecha_promo_canjeada: _f, ...fallbackUpdates } = dbUpdates;
+      const retry = await supabaseAdmin
+        .from('pedidos')
+        .update(fallbackUpdates)
+        .eq('id', id)
+        .eq('org_id', org_id)
+        .select()
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) throw error;
 

@@ -1,5 +1,18 @@
 import { supabaseAdmin } from '../lib/supabase';
 import { escapeLike } from '../lib/validate';
+import { LealtadService, esErrorColumnaOpcionalLealtad } from './lealtad.service';
+
+const ESTADOS_ACTIVOS_PEDIDO = new Set(['recibido', 'lavando', 'secando', 'doblando', 'listo']);
+
+function redondearDosDecimales(valor: number): number {
+  const n = Math.round(valor * 100) / 100;
+  return n === 0 ? 0 : n;
+}
+
+function extraerNombreRelacion(rel: { nombre?: string | null } | Array<{ nombre?: string | null }> | null | undefined, fallback: string): string {
+  if (Array.isArray(rel)) return rel[0]?.nombre || fallback;
+  return rel?.nombre || fallback;
+}
 
 export class ClientesService {
   static normalizarYValidarTelefono(tel: string): string {
@@ -130,6 +143,203 @@ export class ClientesService {
       throw error;
     }
     return data;
+  }
+
+  static async obtenerHistorialCliente(id: string, org_id: string) {
+    const cliente = await this.obtenerCliente(id, org_id);
+
+    const selectConLealtad =
+      'id, folio, descripcion, estado, monto_total, saldo_pendiente, descuento_aplicado, promo_canjeada, puntos_generados, monedero_ganado, fecha_promo_canjeada, fecha_entrega_estimada, fecha_entregado, created_at, updated_at, sucursal_id, sucursales(nombre)';
+    const selectSinLealtad =
+      'id, folio, descripcion, estado, monto_total, saldo_pendiente, descuento_aplicado, promo_canjeada, puntos_generados, fecha_entrega_estimada, fecha_entregado, created_at, updated_at, sucursal_id, sucursales(nombre)';
+
+    const fetchPedidosCliente = async (selectCols: string) => {
+      const out: any[] = [];
+      let from = 0;
+      const batchSize = 1000;
+      while (true) {
+        const { data, error } = await supabaseAdmin
+          .from('pedidos')
+          .select(selectCols)
+          .eq('org_id', org_id)
+          .eq('cliente_id', id)
+          .order('created_at', { ascending: false })
+          .range(from, from + batchSize - 1);
+        if (error) throw error;
+        if (!data || data.length === 0) break;
+        out.push(...data);
+        if (data.length < batchSize) break;
+        from += batchSize;
+      }
+      return out;
+    };
+
+    let pedidosList: any[];
+    try {
+      pedidosList = await fetchPedidosCliente(selectConLealtad);
+    } catch (err: any) {
+      if (esErrorColumnaOpcionalLealtad(err)) {
+        pedidosList = await fetchPedidosCliente(selectSinLealtad);
+      } else {
+        throw err;
+      }
+    }
+
+    const pedidoIds = pedidosList.map((p) => p.id).filter(Boolean);
+    const evidenciasPorPedido = new Map<string, any[]>();
+    const movimientosPorPedido = new Map<string, any[]>();
+
+    const CHUNK_SIZE = 200;
+    for (let i = 0; i < pedidoIds.length; i += CHUNK_SIZE) {
+      const chunk = pedidoIds.slice(i, i + CHUNK_SIZE);
+
+      const [evRes, movRes] = await Promise.all([
+        supabaseAdmin
+          .from('pedido_evidencias')
+          .select('id, pedido_id, url, tipo, nota, created_at')
+          .in('pedido_id', chunk)
+          .order('created_at', { ascending: true }),
+        supabaseAdmin
+          .from('movimientos')
+          .select('id, pedido_id, tipo, monto, fecha, metodo_pago, nota, created_at, categorias(nombre)')
+          .eq('org_id', org_id)
+          .in('pedido_id', chunk)
+          .order('fecha', { ascending: false })
+          .order('created_at', { ascending: false }),
+      ]);
+
+      if (evRes.error) throw evRes.error;
+      if (movRes.error) throw movRes.error;
+
+      for (const ev of evRes.data || []) {
+        const arr = evidenciasPorPedido.get(ev.pedido_id) || [];
+        arr.push(ev);
+        evidenciasPorPedido.set(ev.pedido_id, arr);
+      }
+
+      for (const mov of movRes.data || []) {
+        const arr = movimientosPorPedido.get(mov.pedido_id) || [];
+        arr.push({
+          id: mov.id,
+          pedido_id: mov.pedido_id,
+          tipo: mov.tipo,
+          monto: Number(mov.monto) || 0,
+          fecha: mov.fecha,
+          metodo_pago: mov.metodo_pago || null,
+          nota: mov.nota || null,
+          created_at: mov.created_at || null,
+          categoria_nombre: extraerNombreRelacion((mov as any).categorias, 'Sin categoría'),
+        });
+        movimientosPorPedido.set(mov.pedido_id, arr);
+      }
+    }
+
+    const lealtadMap = LealtadService.reconstruirLealtadHistorial(
+      pedidosList,
+      cliente.apto_promociones !== false
+    );
+
+    let pedidosActivos = 0;
+    let pedidosEntregados = 0;
+    let pedidosCancelados = 0;
+    let totalFacturado = 0;
+    let totalCobradoGlobal = 0;
+    let saldoPendienteTotal = 0;
+    let totalDescuentosGastados = 0;
+    let canjesRealizados = 0;
+    let totalMonederoAcumulado = 0;
+    let totalFotos = 0;
+
+    const pedidosEnriquecidos = pedidosList.map((p) => {
+      const evidencias = evidenciasPorPedido.get(p.id) || [];
+      const movimientos = movimientosPorPedido.get(p.id) || [];
+      const lealtad = lealtadMap.get(p.id) || {
+        monedero_ganado: 0,
+        monedero_ganado_exacto: true,
+        descuento_aplicado: Math.max(0, Number(p.descuento_aplicado) || 0),
+        promo_canjeada: Boolean(Number(p.descuento_aplicado) > 0),
+        fecha_promo_canjeada: null,
+        fecha_promo_exacta: false,
+        tope_alcanzado: false,
+      };
+
+      const cobradoPedido = redondearDosDecimales(
+        movimientos.reduce((sum, m) => {
+          const val = Number(m.monto) || 0;
+          return m.tipo === 'egreso' ? sum - val : sum + val;
+        }, 0)
+      );
+
+      totalFotos += evidencias.length;
+      totalCobradoGlobal += cobradoPedido;
+
+      if (p.estado === 'cancelado') {
+        pedidosCancelados += 1;
+      } else {
+        if (p.estado === 'entregado') pedidosEntregados += 1;
+        else if (ESTADOS_ACTIVOS_PEDIDO.has(p.estado)) pedidosActivos += 1;
+
+        totalFacturado += Number(p.monto_total) || 0;
+        saldoPendienteTotal += Math.max(0, Number(p.saldo_pendiente) || 0);
+        totalDescuentosGastados += lealtad.descuento_aplicado;
+        if (lealtad.descuento_aplicado > 0) canjesRealizados += 1;
+        totalMonederoAcumulado += lealtad.monedero_ganado;
+      }
+
+      return {
+        id: p.id,
+        folio: p.folio,
+        descripcion: p.descripcion || '',
+        estado: p.estado,
+        monto_total: Number(p.monto_total) || 0,
+        saldo_pendiente: Math.max(0, Number(p.saldo_pendiente) || 0),
+        descuento_aplicado: lealtad.descuento_aplicado,
+        promo_canjeada: lealtad.promo_canjeada,
+        puntos_generados: Boolean(p.puntos_generados),
+        monedero_ganado: lealtad.monedero_ganado,
+        monedero_ganado_exacto: lealtad.monedero_ganado_exacto,
+        fecha_promo_canjeada: lealtad.fecha_promo_canjeada,
+        fecha_promo_exacta: lealtad.fecha_promo_exacta,
+        tope_alcanzado: lealtad.tope_alcanzado,
+        fecha_entrega_estimada: p.fecha_entrega_estimada || null,
+        fecha_entregado: p.fecha_entregado || null,
+        created_at: p.created_at,
+        updated_at: p.updated_at || null,
+        sucursal_id: p.sucursal_id || null,
+        sucursal_nombre: extraerNombreRelacion(p.sucursales, 'Sin sucursal'),
+        total_cobrado: cobradoPedido,
+        evidencias,
+        movimientos,
+      };
+    });
+
+    const monederoActual = Math.min(
+      LealtadService.MONEDERO_MAX,
+      Math.max(0, Number(cliente.monedero) || 0)
+    );
+    const contadorServicios = Math.max(0, Number(cliente.contador_servicios) || 0);
+
+    return {
+      cliente,
+      resumen: {
+        total_pedidos: pedidosList.length,
+        pedidos_activos: pedidosActivos,
+        pedidos_entregados: pedidosEntregados,
+        pedidos_cancelados: pedidosCancelados,
+        total_facturado: redondearDosDecimales(totalFacturado),
+        total_cobrado: redondearDosDecimales(totalCobradoGlobal),
+        saldo_pendiente_total: redondearDosDecimales(saldoPendienteTotal),
+        total_descuentos_gastados: redondearDosDecimales(totalDescuentosGastados),
+        canjes_realizados: canjesRealizados,
+        total_monedero_acumulado: redondearDosDecimales(totalMonederoAcumulado),
+        total_fotos: totalFotos,
+        monedero_actual: redondearDosDecimales(monederoActual),
+        monedero_max: LealtadService.MONEDERO_MAX,
+        contador_servicios: contadorServicios,
+        servicios_en_ciclo: contadorServicios % LealtadService.SERVICIOS_POR_CICLO,
+      },
+      pedidos: pedidosEnriquecidos,
+    };
   }
 
   static async crearCliente(org_id: string, body: any) {
