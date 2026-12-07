@@ -552,14 +552,14 @@ function compararTimestampsAscNullsLast(
 }
 
 function compararPedidosActivos(a: PedidoRecord, b: PedidoRecord): number {
+  const cmpCreated = compararTimestampsDescNullsLast(a.created_at, b.created_at);
+  if (cmpCreated !== 0) return cmpCreated;
+
   const cmpEstimada = compararTimestampsAscNullsLast(
     a.fecha_entrega_estimada,
     b.fecha_entrega_estimada
   );
   if (cmpEstimada !== 0) return cmpEstimada;
-
-  const cmpCreated = compararTimestampsDescNullsLast(a.created_at, b.created_at);
-  if (cmpCreated !== 0) return cmpCreated;
 
   return compararTextoAsc(a.id, b.id);
 }

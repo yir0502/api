@@ -192,7 +192,7 @@ describe('GET /pedidos listado paginado, filtros y retrocompatibilidad', () => {
     });
   });
 
-  describe('2) Activos en lotes (>1000 filas) y ordenamiento por urgencia', () => {
+  describe('2) Activos en lotes (>1000 filas) y ordenamiento por fecha de registro', () => {
     it('itera lotes de 1000 filas ordenados por id sin truncar activos ni count', async () => {
       const estadosActivos = ['recibido', 'lavando', 'secando', 'doblando', 'listo'];
       dbState.pedidos = [
@@ -221,18 +221,18 @@ describe('GET /pedidos listado paginado, filtros y retrocompatibilidad', () => {
       }
     });
 
-    it('ordena activos por fecha_entrega_estimada ASC con nulos y vacios al final y desempate created_at DESC', async () => {
+    it('ordena activos por created_at DESC con nulos y vacios al final y desempate fecha_entrega_estimada ASC', async () => {
       dbState.pedidos = [
-        buildPedido(1, { id: 'ped-empty', fecha_entrega_estimada: '', created_at: '2026-11-27T09:00:00.000Z' }),
-        buildPedido(2, { id: 'ped-tie-old', fecha_entrega_estimada: '2026-11-29T10:00:00.000Z', created_at: '2026-11-27T08:00:00.000Z' }),
-        buildPedido(3, { id: 'ped-null', fecha_entrega_estimada: null, created_at: '2026-11-27T15:00:00.000Z' }),
-        buildPedido(4, { id: 'ped-first', fecha_entrega_estimada: '2026-11-28T10:00:00.000Z', created_at: '2026-11-27T07:00:00.000Z' }),
-        buildPedido(5, { id: 'ped-tie-new', fecha_entrega_estimada: '2026-11-29T10:00:00.000Z', created_at: '2026-11-27T12:00:00.000Z' }),
+        buildPedido(1, { id: 'ped-empty-created', fecha_entrega_estimada: '2026-11-26T10:00:00.000Z', created_at: '' }),
+        buildPedido(2, { id: 'ped-tie-late', fecha_entrega_estimada: '2026-11-29T10:00:00.000Z', created_at: '2026-11-27T12:00:00.000Z' }),
+        buildPedido(3, { id: 'ped-newest', fecha_entrega_estimada: null, created_at: '2026-11-27T15:00:00.000Z' }),
+        buildPedido(4, { id: 'ped-older', fecha_entrega_estimada: '2026-11-25T10:00:00.000Z', created_at: '2026-11-27T07:00:00.000Z' }),
+        buildPedido(5, { id: 'ped-tie-early', fecha_entrega_estimada: '2026-11-28T10:00:00.000Z', created_at: '2026-11-27T12:00:00.000Z' }),
       ];
 
       const res = await get('/pedidos?paginated=TRUE');
       assert.equal(res.status, 200);
-      assert.deepEqual(idsOf(res), ['ped-first', 'ped-tie-new', 'ped-tie-old', 'ped-null', 'ped-empty']);
+      assert.deepEqual(idsOf(res), ['ped-newest', 'ped-tie-early', 'ped-tie-late', 'ped-older', 'ped-empty-created']);
     });
   });
 
