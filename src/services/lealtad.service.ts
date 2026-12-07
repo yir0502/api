@@ -35,6 +35,23 @@ export class LealtadService {
       : this.BONO_REGULAR;
   }
 
+  static calcularPasoCicloPorMonedero(monedero: number): number {
+    const m = Math.min(this.MONEDERO_MAX, Math.max(0, Number(monedero) || 0));
+    if (m >= this.MONEDERO_MAX) return this.SERVICIOS_POR_CICLO;
+    if (m <= 0) return 0;
+    return Math.min(this.SERVICIOS_POR_CICLO - 1, Math.floor(m / this.BONO_REGULAR));
+  }
+
+  static calcularServiciosEnCiclo(monedero: number, contadorServicios: number): number {
+    const m = Math.min(this.MONEDERO_MAX, Math.max(0, Number(monedero) || 0));
+    if (m >= this.MONEDERO_MAX) return this.SERVICIOS_POR_CICLO;
+    const mod = Math.max(0, Number(contadorServicios) || 0) % this.SERVICIOS_POR_CICLO;
+    if (mod === 0 && m > 0) {
+      return this.calcularPasoCicloPorMonedero(m);
+    }
+    return mod;
+  }
+
   static construirInfoLealtadPublica(
     clienteData: { apto_promociones: boolean; monedero: number; contador_servicios: number },
     pedido: { estado: string; promo_canjeada?: boolean; descuento_aplicado?: number; monto_total?: number; saldo_pendiente?: number }
@@ -45,8 +62,8 @@ export class LealtadService {
 
     const monederoTope = Math.min(this.MONEDERO_MAX, Math.max(0, Number(clienteData.monedero) || 0));
     const contadorServicios = Math.max(0, Number(clienteData.contador_servicios) || 0);
-    const serviciosEnCiclo = contadorServicios % this.SERVICIOS_POR_CICLO;
-    const serviciosParaProxima = this.SERVICIOS_POR_CICLO - serviciosEnCiclo;
+    const serviciosEnCiclo = this.calcularServiciosEnCiclo(monederoTope, contadorServicios);
+    const serviciosParaProxima = Math.max(0, this.SERVICIOS_POR_CICLO - serviciosEnCiclo);
     const proximaGanancia = monederoTope >= this.MONEDERO_MAX
       ? 0
       : (serviciosEnCiclo === this.SERVICIOS_POR_CICLO - 1 ? this.BONO_CICLO : this.BONO_REGULAR);
@@ -82,9 +99,13 @@ export class LealtadService {
 
     if (cliente) {
       const monederoAct = Math.min(this.MONEDERO_MAX, Number(cliente.monedero) || 0);
+      const nuevoMonedero = Math.max(0, Number((monederoAct - descuentoAplicado).toFixed(2)));
       await supabaseAdmin
         .from('clientes')
-        .update({ monedero: Math.max(0, monederoAct - descuentoAplicado) })
+        .update({
+          monedero: nuevoMonedero,
+          contador_servicios: this.calcularPasoCicloPorMonedero(nuevoMonedero),
+        })
         .eq('id', clienteId)
         .eq('org_id', orgId);
     }
@@ -103,10 +124,13 @@ export class LealtadService {
 
     if (cliente) {
       const monederoAct = Number(cliente.monedero) || 0;
-      const nuevoMonedero = Math.min(this.MONEDERO_MAX, monederoAct + monto);
+      const nuevoMonedero = Math.min(this.MONEDERO_MAX, Number((monederoAct + monto).toFixed(2)));
       await supabaseAdmin
         .from('clientes')
-        .update({ monedero: nuevoMonedero })
+        .update({
+          monedero: nuevoMonedero,
+          contador_servicios: this.calcularPasoCicloPorMonedero(nuevoMonedero),
+        })
         .eq('id', clienteId)
         .eq('org_id', orgId);
     }
@@ -147,7 +171,8 @@ export class LealtadService {
     orgId: string,
     clienteId: string,
     puntosYaGenerados: boolean,
-    nowIso: string
+    nowIso: string,
+    pedidoConDescuento = false
   ): Promise<{ puntosGenerados: boolean; monederoGanado: number }> {
     const { data: cliente } = await supabaseAdmin
       .from('clientes')
@@ -158,20 +183,34 @@ export class LealtadService {
 
     if (!cliente) return { puntosGenerados: false, monederoGanado: 0 };
 
+    if (pedidoConDescuento) {
+      await supabaseAdmin
+        .from('clientes')
+        .update({ ultima_visita: nowIso })
+        .eq('id', clienteId)
+        .eq('org_id', orgId);
+      return { puntosGenerados: false, monederoGanado: 0 };
+    }
+
     if (!puntosYaGenerados && cliente.apto_promociones !== false) {
       const monederoAct = Number(cliente.monedero) || 0;
       if (monederoAct >= this.MONEDERO_MAX) {
         await supabaseAdmin
           .from('clientes')
-          .update({ monedero: this.MONEDERO_MAX, ultima_visita: nowIso })
+          .update({
+            monedero: this.MONEDERO_MAX,
+            contador_servicios: this.SERVICIOS_POR_CICLO,
+            ultima_visita: nowIso,
+          })
           .eq('id', clienteId)
           .eq('org_id', orgId);
         return { puntosGenerados: true, monederoGanado: 0 };
       } else {
-        const contadorAct = Number(cliente.contador_servicios) || 0;
-        const nuevoContador = contadorAct + 1;
-        const ganancia = this.calcularGananciaPorContador(nuevoContador);
-        const nuevoMonedero = Math.min(this.MONEDERO_MAX, monederoAct + ganancia);
+        const pasoPrevio = this.calcularServiciosEnCiclo(monederoAct, Number(cliente.contador_servicios) || 0);
+        const nuevoPaso = pasoPrevio >= this.SERVICIOS_POR_CICLO ? 1 : pasoPrevio + 1;
+        const ganancia = this.calcularGananciaPorContador(nuevoPaso);
+        const nuevoMonedero = Math.min(this.MONEDERO_MAX, Number((monederoAct + ganancia).toFixed(2)));
+        const nuevoContador = nuevoMonedero >= this.MONEDERO_MAX ? this.SERVICIOS_POR_CICLO : nuevoPaso;
         const monederoGanado = Math.max(0, Number((nuevoMonedero - monederoAct).toFixed(2)));
         await supabaseAdmin
           .from('clientes')
@@ -194,7 +233,11 @@ export class LealtadService {
     }
   }
 
-  static async revertirCashbackEntrega(orgId: string, clienteId: string): Promise<boolean> {
+  static async revertirCashbackEntrega(
+    orgId: string,
+    clienteId: string,
+    monederoGanadoRegistrado?: number | null
+  ): Promise<boolean> {
     const { data: cliente } = await supabaseAdmin
       .from('clientes')
       .select('contador_servicios, monedero, apto_promociones')
@@ -205,9 +248,12 @@ export class LealtadService {
     if (cliente && cliente.apto_promociones !== false) {
       const contadorAct = Number(cliente.contador_servicios) || 0;
       const monederoAct = Number(cliente.monedero) || 0;
-      const ganancia = this.calcularGananciaPorContador(contadorAct);
-      const nuevoContador = Math.max(0, contadorAct - 1);
-      const nuevoMonedero = Math.max(0, monederoAct - ganancia);
+      const montoRevertir =
+        monederoGanadoRegistrado !== undefined && monederoGanadoRegistrado !== null
+          ? Math.max(0, Number(monederoGanadoRegistrado) || 0)
+          : this.calcularGananciaPorContador(contadorAct);
+      const nuevoMonedero = Math.max(0, Number((monederoAct - montoRevertir).toFixed(2)));
+      const nuevoContador = this.calcularPasoCicloPorMonedero(nuevoMonedero);
 
       await supabaseAdmin
         .from('clientes')
@@ -329,7 +375,10 @@ export class LealtadService {
 
     const { error: updateClienteError } = await supabaseAdmin
       .from('clientes')
-      .update({ monedero: monederoRestante })
+      .update({
+        monedero: monederoRestante,
+        contador_servicios: this.calcularPasoCicloPorMonedero(monederoRestante),
+      })
       .eq('id', pedido.cliente_id)
       .eq('org_id', orgId);
 
@@ -390,13 +439,23 @@ export class LealtadService {
         ganado = 0;
         ganadoExacto = true;
         topeAlcanzado = false;
+      } else if (canjeado) {
+        const tieneGanadoExplicito = p.monedero_ganado !== null && p.monedero_ganado !== undefined;
+        ganado = tieneGanadoExplicito ? Math.max(0, Number(p.monedero_ganado) || 0) : 0;
+        ganadoExacto = true;
+        topeAlcanzado = false;
+        if (ganado > 0) {
+          monederoSim = Math.min(this.MONEDERO_MAX, Number((monederoSim + ganado).toFixed(2)));
+        }
+        contadorSim = this.calcularPasoCicloPorMonedero(monederoSim);
       } else if (p.monedero_ganado !== null && p.monedero_ganado !== undefined) {
         ganado = Math.max(0, Number(p.monedero_ganado) || 0);
         ganadoExacto = true;
         topeAlcanzado = Boolean(p.puntos_generados && ganado === 0);
         if (ganado > 0) {
-          contadorSim += 1;
+          contadorSim = (contadorSim % this.SERVICIOS_POR_CICLO) + 1;
           monederoSim = Math.min(this.MONEDERO_MAX, Number((monederoSim + ganado).toFixed(2)));
+          if (monederoSim >= this.MONEDERO_MAX) contadorSim = this.SERVICIOS_POR_CICLO;
         }
       } else if (Boolean(p.puntos_generados)) {
         if (monederoSim >= this.MONEDERO_MAX) {
@@ -404,11 +463,12 @@ export class LealtadService {
           topeAlcanzado = true;
           ganadoExacto = false;
         } else {
-          contadorSim += 1;
+          contadorSim = (contadorSim % this.SERVICIOS_POR_CICLO) + 1;
           const teorica = this.calcularGananciaPorContador(contadorSim);
           const nuevoMon = Math.min(this.MONEDERO_MAX, Number((monederoSim + teorica).toFixed(2)));
           ganado = Math.max(0, Number((nuevoMon - monederoSim).toFixed(2)));
           monederoSim = nuevoMon;
+          if (monederoSim >= this.MONEDERO_MAX) contadorSim = this.SERVICIOS_POR_CICLO;
           topeAlcanzado = false;
           ganadoExacto = false;
         }

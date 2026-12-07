@@ -12,6 +12,7 @@ const clientesMod = await import('../dist/services/clientes.service.js');
 const supabaseAdmin = supabaseMod.supabaseAdmin ?? supabaseMod.default.supabaseAdmin;
 const LealtadService = lealtadMod.LealtadService ?? lealtadMod.default.LealtadService;
 const ClientesService = clientesMod.ClientesService ?? clientesMod.default.ClientesService;
+const PedidosService = (await import('../dist/services/pedidos.service.js')).PedidosService;
 
 const ORG_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const ORG_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -25,7 +26,7 @@ const dbState = {
   selectsPedidos: [],
 };
 
-function createBuilder(tableName) {
+  function createBuilder(tableName) {
   const s = {
     table: tableName,
     selectCols: '',
@@ -34,10 +35,11 @@ function createBuilder(tableName) {
     orders: [],
     rangeFrom: null,
     rangeTo: null,
+    updatePatch: null,
   };
 
   function runQuery(singleMode) {
-    if (s.table === 'pedidos') {
+    if (s.table === 'pedidos' && !s.updatePatch) {
       s.selectCols && dbState.selectsPedidos.push(s.selectCols);
       if (
         dbState.simularFaltaColumnasLealtad &&
@@ -57,11 +59,23 @@ function createBuilder(tableName) {
       movimientos: dbState.movimientos,
     };
 
-    let rows = (sources[s.table] ?? []).filter((row) => {
+    const list = sources[s.table] ?? [];
+    let rows = list.filter((row) => {
       if (s.eqFilters.some((f) => row[f.col] !== f.val)) return false;
       if (s.inFilters.some((f) => !f.values.includes(row[f.col]))) return false;
       return true;
     });
+
+    if (s.updatePatch) {
+      for (const row of rows) {
+        Object.assign(row, s.updatePatch);
+      }
+      const clonedUpd = rows.map((r) => ({ ...r }));
+      if (singleMode === 'single') {
+        return { data: clonedUpd[0] ?? null, error: clonedUpd[0] ? null : { code: 'PGRST116', message: '0 rows' } };
+      }
+      return { data: clonedUpd, error: null };
+    }
 
     if (s.orders.length > 0) {
       rows = [...rows].sort((a, b) => {
@@ -83,6 +97,9 @@ function createBuilder(tableName) {
       if (!cloned[0]) return { data: null, error: { code: 'PGRST116', message: '0 rows' } };
       return { data: cloned[0], error: null };
     }
+    if (singleMode === 'maybeSingle') {
+      return { data: cloned[0] ?? null, error: null };
+    }
     return { data: cloned, error: null };
   }
 
@@ -91,12 +108,24 @@ function createBuilder(tableName) {
       s.selectCols = String(cols || '');
       return builder;
     },
+    update(patch) {
+      s.updatePatch = { ...patch };
+      return builder;
+    },
     eq(col, val) {
       s.eqFilters.push({ col, val });
       return builder;
     },
     in(col, values) {
       s.inFilters.push({ col, values: [...values] });
+      return builder;
+    },
+    ilike(col, val) {
+      const needle = String(val || '').toLowerCase();
+      s.eqFilters.push({ col, val: val }); // overridden below via custom filter check if needed
+      s.eqFilters.pop();
+      const prevFilter = builder._ilike;
+      builder._ilike = [...(prevFilter || []), { col, needle }];
       return builder;
     },
     order(col, opts) {
@@ -111,9 +140,31 @@ function createBuilder(tableName) {
     single() {
       return Promise.resolve(runQuery('single'));
     },
+    maybeSingle() {
+      return Promise.resolve(runQuery('maybeSingle'));
+    },
     then(onFulfilled, onRejected) {
       return Promise.resolve(runQuery('many')).then(onFulfilled, onRejected);
     },
+  };
+
+  const origRun = runQuery;
+  runQuery = (singleMode) => {
+    if (builder._ilike?.length) {
+      const sources = { clientes: dbState.clientes, pedidos: dbState.pedidos };
+      const list = sources[s.table] ?? [];
+      // Temporarily filter eq + ilike
+      const matched = list.filter((row) => {
+        if (s.eqFilters.some((f) => String(row[f.col] ?? '').toLowerCase() !== String(f.val ?? '').toLowerCase())) return false;
+        if (builder._ilike.some((f) => String(row[f.col] ?? '').toLowerCase() !== f.needle)) return false;
+        return true;
+      });
+      if (s.updatePatch) {
+        matched.forEach((r) => Object.assign(r, s.updatePatch));
+      }
+      return { data: singleMode === 'maybeSingle' ? (matched[0] ? { ...matched[0] } : null) : matched.map((r) => ({ ...r })), error: null };
+    }
+    return origRun(singleMode);
   };
 
   return builder;
@@ -245,7 +296,7 @@ describe('LealtadService.reconstruirLealtadHistorial y ClientesService.obtenerHi
     assert.equal(hist.resumen.saldo_pendiente_total, 20);
     assert.equal(hist.resumen.total_descuentos_gastados, 10);
     assert.equal(hist.resumen.canjes_realizados, 1);
-    assert.equal(hist.resumen.total_monedero_acumulado, 20); // 10 + 10 reconstruidos
+    assert.equal(hist.resumen.total_monedero_acumulado, 10); // ped-1 (+10), ped-2 canjeado (+0)
     assert.equal(hist.resumen.total_fotos, 1);
     assert.equal(hist.pedidos[0].folio, 'LAV-0002');
     assert.equal(hist.pedidos[0].evidencias.length, 1);
@@ -259,5 +310,59 @@ describe('LealtadService.reconstruirLealtadHistorial y ClientesService.obtenerHi
       () => ClientesService.obtenerHistorialCliente('cli-b', ORG_A),
       (err) => err?.status === 404
     );
+  });
+
+  it('calcularServiciosEnCiclo maneja correctamente tope $50 y modulos de 4 con saldo', () => {
+    assert.equal(LealtadService.calcularServiciosEnCiclo(50, 4), 4);
+    assert.equal(LealtadService.calcularServiciosEnCiclo(50, 8), 4);
+    assert.equal(LealtadService.calcularServiciosEnCiclo(30, 8), 3);
+    assert.equal(LealtadService.calcularServiciosEnCiclo(0, 0), 0);
+    assert.equal(LealtadService.calcularServiciosEnCiclo(10, 1), 1);
+  });
+
+  it('caso Rafael: 4 servicios -> $50 (4/4) -> canje $50 en LAV-6LS5 (0/0 y sin cashback al entregar) -> LAV-T496 ($10 y 1/4)', async () => {
+    const cliId = '9126a558-1fb0-414d-8264-a8ca2f09133c';
+    dbState.clientes = [
+      {
+        id: cliId,
+        org_id: ORG_A,
+        nombre: 'Rafael',
+        telefono: '7471654166',
+        apto_promociones: true,
+        monedero: 0,
+        contador_servicios: 0,
+      },
+    ];
+    dbState.pedidos = [
+      { id: 'r1', org_id: ORG_A, cliente_id: cliId, folio: 'LAV-ESU7', estado: 'recibido', monto_total: 180, saldo_pendiente: 180, descuento_aplicado: 0, promo_canjeada: false, puntos_generados: false },
+      { id: 'r2', org_id: ORG_A, cliente_id: cliId, folio: 'LAV-LGL5', estado: 'recibido', monto_total: 330, saldo_pendiente: 330, descuento_aplicado: 0, promo_canjeada: false, puntos_generados: false },
+      { id: 'r3', org_id: ORG_A, cliente_id: cliId, folio: 'LAV-57HK', estado: 'recibido', monto_total: 565, saldo_pendiente: 565, descuento_aplicado: 0, promo_canjeada: false, puntos_generados: false },
+      { id: 'r4', org_id: ORG_A, cliente_id: cliId, folio: 'LAV-Z253', estado: 'recibido', monto_total: 260, saldo_pendiente: 260, descuento_aplicado: 0, promo_canjeada: false, puntos_generados: false },
+      { id: 'r5', org_id: ORG_A, cliente_id: cliId, folio: 'LAV-6LS5', estado: 'lavando', monto_total: 265, saldo_pendiente: 265, descuento_aplicado: 0, promo_canjeada: false, puntos_generados: false },
+      { id: 'r6', org_id: ORG_A, cliente_id: cliId, folio: 'LAV-T496', estado: 'lavando', monto_total: 420, saldo_pendiente: 420, descuento_aplicado: 0, promo_canjeada: false, puntos_generados: false },
+    ];
+
+    for (const pedId of ['r1', 'r2', 'r3', 'r4']) {
+      await PedidosService.actualizarPedido(pedId, ORG_A, { estado: 'entregado' });
+    }
+    assert.equal(dbState.clientes[0].monedero, 50);
+    assert.equal(dbState.clientes[0].contador_servicios, 4);
+
+    // Canjear $50 en LAV-6LS5 => monedero=0 y contador=0
+    await LealtadService.canjearMonederoEnPedido(ORG_A, 'LAV-6LS5');
+    assert.equal(dbState.clientes[0].monedero, 0);
+    assert.equal(dbState.clientes[0].contador_servicios, 0);
+
+    // Entregar LAV-6LS5 (canjeado) => NO genera cashback y conserva 0/0
+    await PedidosService.actualizarPedido('r5', ORG_A, { estado: 'entregado' });
+    assert.equal(dbState.clientes[0].monedero, 0);
+    assert.equal(dbState.clientes[0].contador_servicios, 0);
+    assert.equal(dbState.pedidos.find((p) => p.id === 'r5').puntos_generados, false);
+
+    // Entregar LAV-T496 => suma exactamente $10 y contador=1 (1/4)
+    await PedidosService.actualizarPedido('r6', ORG_A, { estado: 'entregado' });
+    assert.equal(dbState.clientes[0].monedero, 10);
+    assert.equal(dbState.clientes[0].contador_servicios, 1);
+    assert.equal(dbState.pedidos.find((p) => p.id === 'r6').monedero_ganado, 10);
   });
 });

@@ -1072,13 +1072,21 @@ export class PedidosService {
       const nowIso = new Date().toISOString();
       dbUpdates.fecha_entregado = nowIso;
       if (currentPedido.cliente_id) {
+        const tieneDescuentoAplicado = Boolean(
+          (dbUpdates.promo_canjeada ?? currentPedido.promo_canjeada) ||
+          Number(dbUpdates.descuento_aplicado ?? currentPedido.descuento_aplicado) > 0
+        );
         const cashback = await LealtadService.otorgarCashbackEntrega(
           org_id,
           currentPedido.cliente_id,
           Boolean(currentPedido.puntos_generados),
-          nowIso
+          nowIso,
+          tieneDescuentoAplicado
         );
-        if (cashback.puntosGenerados) {
+        if (tieneDescuentoAplicado) {
+          dbUpdates.puntos_generados = false;
+          dbUpdates.monedero_ganado = 0;
+        } else if (cashback.puntosGenerados) {
           dbUpdates.puntos_generados = true;
           dbUpdates.monedero_ganado = cashback.monederoGanado;
         }

@@ -336,7 +336,7 @@ export class ClientesService {
         monedero_actual: redondearDosDecimales(monederoActual),
         monedero_max: LealtadService.MONEDERO_MAX,
         contador_servicios: contadorServicios,
-        servicios_en_ciclo: contadorServicios % LealtadService.SERVICIOS_POR_CICLO,
+        servicios_en_ciclo: LealtadService.calcularServiciosEnCiclo(monederoActual, contadorServicios),
       },
       pedidos: pedidosEnriquecidos,
     };
