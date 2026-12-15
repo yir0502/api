@@ -1,5 +1,27 @@
 import { supabaseAdmin } from '../lib/supabase';
 import { escapeLike } from '../lib/validate';
+import {
+  CATEGORIAS_SERVICIO,
+  CategoriaServicio,
+  EXPRESS_MODOS_SERVICIO,
+  ExpressModoServicio,
+  ServiciosValidationError,
+  TIPOS_COBRO_SERVICIO,
+  TipoCobroServicio,
+  esErrorTablaOColumnaFaltante,
+} from './servicios.types';
+import {
+  ExpressReglaCategoria,
+  ServiciosExtrasService,
+} from './servicios-extras.service';
+
+export {
+  CATEGORIAS_SERVICIO,
+  TIPOS_COBRO_SERVICIO,
+  EXPRESS_MODOS_SERVICIO,
+  ServiciosValidationError,
+};
+export type { CategoriaServicio, TipoCobroServicio, ExpressModoServicio };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_ICONO = 'local_laundry_service';
@@ -9,15 +31,12 @@ const MAX_ICONO_LEN = 40;
 const MAX_BUSQUEDA_LEN = 100;
 const SELECT_SERVICIOS_COLUMNS =
   'id, org_id, nombre, variante, categoria, tipo_cobro, precio, minimo_kg, icono, orden, activo, created_at, updated_at';
-
-export const CATEGORIAS_SERVICIO = ['por_kilo', 'cobijas', 'calzado', 'otros'] as const;
-export const TIPOS_COBRO_SERVICIO = ['kg', 'pieza', 'par'] as const;
-
-export type CategoriaServicio = (typeof CATEGORIAS_SERVICIO)[number];
-export type TipoCobroServicio = (typeof TIPOS_COBRO_SERVICIO)[number];
+const SELECT_SERVICIOS_COLUMNS_EXTENDED =
+  'id, org_id, nombre, variante, categoria, tipo_cobro, precio, minimo_kg, icono, orden, activo, express_modo, express_cargo, created_at, updated_at';
 
 const CATEGORIAS_SET: ReadonlySet<string> = new Set<string>(CATEGORIAS_SERVICIO);
 const TIPOS_COBRO_SET: ReadonlySet<string> = new Set<string>(TIPOS_COBRO_SERVICIO);
+const EXPRESS_MODOS_SET: ReadonlySet<string> = new Set<string>(EXPRESS_MODOS_SERVICIO);
 
 export interface ServicioCatalogo {
   id: string;
@@ -31,6 +50,10 @@ export interface ServicioCatalogo {
   icono: string;
   orden: number;
   activo: boolean;
+  express_modo: ExpressModoServicio;
+  express_cargo: number | null;
+  express_habilitado: boolean;
+  express_extra: number;
   created_at: string;
   updated_at: string;
 }
@@ -45,6 +68,8 @@ export interface ServicioCreateInput {
   icono?: string;
   orden?: number;
   activo?: boolean;
+  express_modo?: ExpressModoServicio;
+  express_cargo?: number | null;
 }
 
 export interface ServicioUpdateInput {
@@ -57,6 +82,8 @@ export interface ServicioUpdateInput {
   icono?: string;
   orden?: number;
   activo?: boolean;
+  express_modo?: ExpressModoServicio;
+  express_cargo?: number | null;
 }
 
 export interface ListarServiciosFilters {
@@ -70,16 +97,6 @@ export interface SeedServiciosResult {
   inserted: number;
   skipped: number;
   servicios: ServicioCatalogo[];
-}
-
-export class ServiciosValidationError extends Error {
-  readonly status: 400 | 404 | 409;
-
-  constructor(status: 400 | 404 | 409, message: string) {
-    super(message);
-    this.name = 'ServiciosValidationError';
-    this.status = status;
-  }
 }
 
 export const SERVICIOS_CATALOGO_BASE: ReadonlyArray<ServicioCreateInput> = [
@@ -475,7 +492,33 @@ function parsearFiltroBusqueda(raw: unknown): string | undefined {
   return limpio;
 }
 
-function mapearFilaServicio(raw: unknown): ServicioCatalogo {
+function resolverExpressServicio(
+  categoria: CategoriaServicio,
+  expressModo: ExpressModoServicio,
+  expressCargo: number | null,
+  reglasMap?: ReadonlyMap<CategoriaServicio, ExpressReglaCategoria>
+): { express_habilitado: boolean; express_extra: number } {
+  if (expressModo === 'no_aplica') {
+    return { express_habilitado: false, express_extra: 0 };
+  }
+  if (expressModo === 'personalizado') {
+    const monto = expressCargo !== null && Number.isFinite(expressCargo) ? round2(expressCargo) : 0;
+    return { express_habilitado: monto >= 0, express_extra: monto };
+  }
+  const regla = reglasMap?.get(categoria);
+  if (!regla || !regla.activo) {
+    return { express_habilitado: false, express_extra: 0 };
+  }
+  return {
+    express_habilitado: true,
+    express_extra: normalizarNumeroBD(regla.cargo_extra),
+  };
+}
+
+function mapearFilaServicio(
+  raw: unknown,
+  reglasMap?: ReadonlyMap<CategoriaServicio, ExpressReglaCategoria>
+): ServicioCatalogo {
   if (!esRegistro(raw) || typeof raw.id !== 'string' || typeof raw.org_id !== 'string') {
     throw new Error('Respuesta inválida al leer el servicio desde base de datos.');
   }
@@ -498,6 +541,19 @@ function mapearFilaServicio(raw: unknown): ServicioCatalogo {
       ? raw.minimo_kg
       : null;
 
+  const expressModoRaw =
+    typeof raw.express_modo === 'string' ? raw.express_modo.trim().toLowerCase() : '';
+  const expressModo: ExpressModoServicio = EXPRESS_MODOS_SET.has(expressModoRaw)
+    ? (expressModoRaw as ExpressModoServicio)
+    : 'heredar';
+  const expressCargoRaw =
+    typeof raw.express_cargo === 'number' || typeof raw.express_cargo === 'string'
+      ? raw.express_cargo
+      : null;
+  const expressCargo =
+    expressModo === 'personalizado' ? normalizarNumeroNullableBD(expressCargoRaw) : null;
+  const resolvedExpress = resolverExpressServicio(categoria, expressModo, expressCargo, reglasMap);
+
   return {
     id: raw.id,
     org_id: raw.org_id,
@@ -516,6 +572,10 @@ function mapearFilaServicio(raw: unknown): ServicioCatalogo {
         : DEFAULT_ICONO,
     orden,
     activo: typeof raw.activo === 'boolean' ? raw.activo : true,
+    express_modo: expressModo,
+    express_cargo: expressCargo,
+    express_habilitado: resolvedExpress.express_habilitado,
+    express_extra: resolvedExpress.express_extra,
     created_at: typeof raw.created_at === 'string' ? raw.created_at : '',
     updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : '',
   };
@@ -630,6 +690,28 @@ function validarActivo(valor: unknown): boolean {
   return valor;
 }
 
+function validarExpressModo(valor: unknown): ExpressModoServicio {
+  if (valor === undefined) return 'heredar';
+  if (typeof valor !== 'string' || !EXPRESS_MODOS_SET.has(valor)) {
+    throw new ServiciosValidationError(
+      400,
+      'El modo Express debe ser heredar, personalizado o no_aplica.'
+    );
+  }
+  return valor as ExpressModoServicio;
+}
+
+function validarExpressCargo(valor: unknown): number | null {
+  if (valor === undefined || valor === null) return null;
+  if (typeof valor !== 'number' || !Number.isFinite(valor) || valor < 0) {
+    throw new ServiciosValidationError(
+      400,
+      'El recargo Express personalizado debe ser mayor o igual a 0.'
+    );
+  }
+  return round2(valor);
+}
+
 export async function listarServicios(
   orgId: string,
   filters: ListarServiciosFilters = {}
@@ -640,32 +722,34 @@ export async function listarServicios(
   const tipoCobro = parsearFiltroTipoCobro(filters.tipo_cobro);
   const q = parsearFiltroBusqueda(filters.q);
 
-  let query = supabaseAdmin
-    .from('servicios')
-    .select(SELECT_SERVICIOS_COLUMNS)
-    .eq('org_id', orgLimpia);
+  const construirQuery = (cols: string) => {
+    let query = supabaseAdmin.from('servicios').select(cols).eq('org_id', orgLimpia);
+    if (activo !== undefined) query = query.eq('activo', activo);
+    if (categoria !== undefined) query = query.eq('categoria', categoria);
+    if (tipoCobro !== undefined) query = query.eq('tipo_cobro', tipoCobro);
+    if (q !== undefined) {
+      const termino = escapeLike(q);
+      query = query.or(`nombre.ilike.%${termino}%,variante.ilike.%${termino}%`);
+    }
+    return query.order('orden', { ascending: true }).order('nombre', { ascending: true });
+  };
 
-  if (activo !== undefined) {
-    query = query.eq('activo', activo);
-  }
-  if (categoria !== undefined) {
-    query = query.eq('categoria', categoria);
-  }
-  if (tipoCobro !== undefined) {
-    query = query.eq('tipo_cobro', tipoCobro);
-  }
-  if (q !== undefined) {
-    const termino = escapeLike(q);
-    query = query.or(`nombre.ilike.%${termino}%,variante.ilike.%${termino}%`);
-  }
+  const [reglasMap, resExt] = await Promise.all([
+    ServiciosExtrasService.cargarMapaReglasExpress(orgLimpia),
+    construirQuery(SELECT_SERVICIOS_COLUMNS_EXTENDED),
+  ]);
 
-  const { data, error } = await query
-    .order('orden', { ascending: true })
-    .order('nombre', { ascending: true });
+  let data = resExt.data;
+  let error = resExt.error;
+  if (error && esErrorTablaOColumnaFaltante(error)) {
+    const fallback = await construirQuery(SELECT_SERVICIOS_COLUMNS);
+    data = fallback.data;
+    error = fallback.error;
+  }
 
   if (error) throw error;
 
-  const filas = Array.isArray(data) ? data.map((fila) => mapearFilaServicio(fila)) : [];
+  const filas = Array.isArray(data) ? data.map((fila) => mapearFilaServicio(fila, reglasMap)) : [];
   return ordenarServicios(filas);
 }
 
@@ -688,23 +772,47 @@ export async function crearServicio(
   const icono = validarIcono(input.icono);
   const orden = validarOrden(input.orden);
   const activo = validarActivo(input.activo);
+  const expressModo = validarExpressModo(input.express_modo);
+  const expressCargoValidado = validarExpressCargo(input.express_cargo);
+  const expressCargo = expressModo === 'personalizado' ? (expressCargoValidado ?? 0) : null;
 
-  const { data, error } = await supabaseAdmin
+  const baseInsert: Record<string, unknown> = {
+    org_id: orgLimpia,
+    nombre,
+    variante,
+    categoria,
+    tipo_cobro: tipoCobro,
+    precio,
+    minimo_kg: minimoKg,
+    icono,
+    orden,
+    activo,
+  };
+  const extendedInsert: Record<string, unknown> =
+    input.express_modo !== undefined || input.express_cargo !== undefined
+      ? { ...baseInsert, express_modo: expressModo, express_cargo: expressCargo }
+      : baseInsert;
+
+  const reglasMap = await ServiciosExtrasService.cargarMapaReglasExpress(orgLimpia);
+
+  const firstInsert = await supabaseAdmin
     .from('servicios')
-    .insert({
-      org_id: orgLimpia,
-      nombre,
-      variante,
-      categoria,
-      tipo_cobro: tipoCobro,
-      precio,
-      minimo_kg: minimoKg,
-      icono,
-      orden,
-      activo,
-    })
-    .select(SELECT_SERVICIOS_COLUMNS)
+    .insert(extendedInsert)
+    .select(SELECT_SERVICIOS_COLUMNS_EXTENDED)
     .single();
+
+  let data: unknown = firstInsert.data;
+  let error = firstInsert.error;
+
+  if (error && esErrorTablaOColumnaFaltante(error)) {
+    const retry = await supabaseAdmin
+      .from('servicios')
+      .insert(baseInsert)
+      .select(SELECT_SERVICIOS_COLUMNS)
+      .single();
+    data = retry.data;
+    error = retry.error;
+  }
 
   if (error) {
     if (esErrorUnicidadPostgres(error)) {
@@ -713,7 +821,7 @@ export async function crearServicio(
     throw error;
   }
 
-  return mapearFilaServicio(data);
+  return mapearFilaServicio(data, reglasMap);
 }
 
 export async function actualizarServicio(
@@ -738,20 +846,39 @@ export async function actualizarServicio(
   if (input.icono !== undefined) patch.icono = validarIcono(input.icono);
   if (input.orden !== undefined) patch.orden = validarOrden(input.orden);
   if (input.activo !== undefined) patch.activo = validarActivo(input.activo);
+  if (input.express_modo !== undefined) patch.express_modo = validarExpressModo(input.express_modo);
+  if (input.express_cargo !== undefined) patch.express_cargo = validarExpressCargo(input.express_cargo);
 
-  const { data: existenteRaw, error: fetchError } = await supabaseAdmin
+  const reglasMap = await ServiciosExtrasService.cargarMapaReglasExpress(orgLimpia);
+
+  const firstFetch = await supabaseAdmin
     .from('servicios')
-    .select(SELECT_SERVICIOS_COLUMNS)
+    .select(SELECT_SERVICIOS_COLUMNS_EXTENDED)
     .eq('id', idLimpio)
     .eq('org_id', orgLimpia)
     .maybeSingle();
+
+  let existenteRaw: unknown = firstFetch.data;
+  let fetchError = firstFetch.error;
+  let soportaColumnasExpress = true;
+  if (fetchError && esErrorTablaOColumnaFaltante(fetchError)) {
+    soportaColumnasExpress = false;
+    const retryFetch = await supabaseAdmin
+      .from('servicios')
+      .select(SELECT_SERVICIOS_COLUMNS)
+      .eq('id', idLimpio)
+      .eq('org_id', orgLimpia)
+      .maybeSingle();
+    existenteRaw = retryFetch.data;
+    fetchError = retryFetch.error;
+  }
 
   if (fetchError) throw fetchError;
   if (!existenteRaw) {
     throw new ServiciosValidationError(404, 'Servicio no encontrado.');
   }
 
-  const existente = mapearFilaServicio(existenteRaw);
+  const existente = mapearFilaServicio(existenteRaw, reglasMap);
   const tipoCobroResultante: TipoCobroServicio = patch.tipo_cobro ?? existente.tipo_cobro;
   const minimoKgResultante =
     tipoCobroResultante === 'kg'
@@ -760,24 +887,69 @@ export async function actualizarServicio(
         : existente.minimo_kg
       : null;
 
-  const { data: actualizadoRaw, error: updateError } = await supabaseAdmin
-    .from('servicios')
-    .update({
-      nombre: patch.nombre ?? existente.nombre,
-      variante: patch.variante !== undefined ? patch.variante : existente.variante,
-      categoria: patch.categoria ?? existente.categoria,
-      tipo_cobro: tipoCobroResultante,
-      precio: patch.precio ?? existente.precio,
-      minimo_kg: minimoKgResultante,
-      icono: patch.icono ?? existente.icono,
-      orden: patch.orden ?? existente.orden,
-      activo: patch.activo ?? existente.activo,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', idLimpio)
-    .eq('org_id', orgLimpia)
-    .select(SELECT_SERVICIOS_COLUMNS)
-    .maybeSingle();
+  const expressModoResultante = patch.express_modo ?? existente.express_modo;
+  const expressCargoResultante =
+    expressModoResultante === 'personalizado'
+      ? patch.express_cargo !== undefined
+        ? (patch.express_cargo ?? 0)
+        : (existente.express_cargo ?? 0)
+      : null;
+
+  const baseUpdate: Record<string, unknown> = {
+    nombre: patch.nombre ?? existente.nombre,
+    variante: patch.variante !== undefined ? patch.variante : existente.variante,
+    categoria: patch.categoria ?? existente.categoria,
+    tipo_cobro: tipoCobroResultante,
+    precio: patch.precio ?? existente.precio,
+    minimo_kg: minimoKgResultante,
+    icono: patch.icono ?? existente.icono,
+    orden: patch.orden ?? existente.orden,
+    activo: patch.activo ?? existente.activo,
+    updated_at: new Date().toISOString(),
+  };
+
+  const extendedUpdate: Record<string, unknown> = soportaColumnasExpress
+    ? {
+        ...baseUpdate,
+        ...(patch.express_modo !== undefined || patch.express_cargo !== undefined
+          ? {
+              express_modo: expressModoResultante,
+              express_cargo: expressCargoResultante,
+            }
+          : {}),
+      }
+    : baseUpdate;
+
+  const firstUpdate = soportaColumnasExpress
+    ? await supabaseAdmin
+        .from('servicios')
+        .update(extendedUpdate)
+        .eq('id', idLimpio)
+        .eq('org_id', orgLimpia)
+        .select(SELECT_SERVICIOS_COLUMNS_EXTENDED)
+        .maybeSingle()
+    : await supabaseAdmin
+        .from('servicios')
+        .update(baseUpdate)
+        .eq('id', idLimpio)
+        .eq('org_id', orgLimpia)
+        .select(SELECT_SERVICIOS_COLUMNS)
+        .maybeSingle();
+
+  let actualizadoRaw: unknown = firstUpdate.data;
+  let updateError = firstUpdate.error;
+
+  if (updateError && esErrorTablaOColumnaFaltante(updateError)) {
+    const retryUpdate = await supabaseAdmin
+      .from('servicios')
+      .update(baseUpdate)
+      .eq('id', idLimpio)
+      .eq('org_id', orgLimpia)
+      .select(SELECT_SERVICIOS_COLUMNS)
+      .maybeSingle();
+    actualizadoRaw = retryUpdate.data;
+    updateError = retryUpdate.error;
+  }
 
   if (updateError) {
     if (esErrorUnicidadPostgres(updateError)) {
@@ -790,7 +962,7 @@ export async function actualizarServicio(
     throw new ServiciosValidationError(404, 'Servicio no encontrado.');
   }
 
-  return mapearFilaServicio(actualizadoRaw);
+  return mapearFilaServicio(actualizadoRaw, reglasMap);
 }
 
 export async function eliminarServicio(

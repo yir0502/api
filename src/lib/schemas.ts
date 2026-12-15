@@ -19,6 +19,17 @@ export const MovimientoUpdateSchema = z.object({
 
 export const MetodoPagoSchema = z.enum(['efectivo', 'transferencia', 'tarjeta', 'mercado_pago', 'otro']);
 
+const PedidoExtraAplicadoSchema = z.object({
+  id: z.string().min(1).max(80),
+  nombre: z.string().trim().min(1).max(120),
+  tipo_cobro: z.enum(['fijo', 'kg']),
+  precio_unitario: z.number().min(0),
+  cantidad_kg: z.number().min(0).optional().nullable(),
+  monto: z.number().min(0),
+  origen: z.enum(['admin', 'cliente']).optional(),
+  agregado_at: z.string().optional().nullable(),
+});
+
 export const PedidoSchema = z.object({
   body: z.object({
     cliente_id: z.string().uuid().optional().nullable(),
@@ -32,6 +43,8 @@ export const PedidoSchema = z.object({
     metodo_pago: MetodoPagoSchema.optional().nullable(),
     categoria_ingreso_id: z.string().uuid().optional().nullable(),
     omitir_whatsapp: z.boolean().optional(),
+    kilos_base: z.number().min(0).optional().nullable(),
+    extras_aplicados: z.array(PedidoExtraAplicadoSchema).optional(),
   })
 });
 
@@ -48,6 +61,8 @@ export const PedidoUpdateSchema = z.object({
     metodo_pago: MetodoPagoSchema.optional().nullable(),
     categoria_ingreso_id: z.string().uuid().optional().nullable(),
     omitir_whatsapp: z.boolean().optional(),
+    kilos_base: z.number().min(0).optional().nullable(),
+    extras_aplicados: z.array(PedidoExtraAplicadoSchema).optional(),
   })
 });
 
@@ -75,6 +90,10 @@ export const CategoriaServicioSchema = z.enum(['por_kilo', 'cobijas', 'calzado',
 
 export const TipoCobroServicioSchema = z.enum(['kg', 'pieza', 'par']);
 
+export const ExpressModoSchema = z.enum(['heredar', 'personalizado', 'no_aplica']);
+
+export const TipoCobroExtraSchema = z.enum(['fijo', 'kg']);
+
 const ServicioBodySchema = z.object({
   nombre: z.string().trim().min(1).max(80),
   variante: z.string().trim().max(60).optional().nullable(),
@@ -85,6 +104,8 @@ const ServicioBodySchema = z.object({
   icono: z.string().trim().min(1).max(40).optional(),
   orden: z.number().int().min(0).optional(),
   activo: z.boolean().optional(),
+  express_modo: ExpressModoSchema.optional(),
+  express_cargo: z.number().min(0).optional().nullable(),
 });
 
 export const ServicioSchema = z.object({
@@ -93,4 +114,38 @@ export const ServicioSchema = z.object({
 
 export const ServicioUpdateSchema = z.object({
   body: ServicioBodySchema.partial(),
+});
+
+export const ExpressReglasUpdateSchema = z.object({
+  body: z.object({
+    reglas: z
+      .array(
+        z.object({
+          categoria: CategoriaServicioSchema,
+          activo: z.boolean(),
+          cargo_extra: z.number().min(0),
+        })
+      )
+      .min(1)
+      .max(10),
+  }),
+});
+
+const ServicioExtraBodySchema = z.object({
+  nombre: z.string().trim().min(1).max(80),
+  descripcion: z.string().trim().max(160).optional().nullable(),
+  tipo_cobro: TipoCobroExtraSchema,
+  precio: z.number().min(0),
+  icono: z.string().trim().min(1).max(40).optional(),
+  orden: z.number().int().min(0).optional(),
+  activo: z.boolean().optional(),
+  disponible_cliente: z.boolean().optional(),
+});
+
+export const ServicioExtraSchema = z.object({
+  body: ServicioExtraBodySchema,
+});
+
+export const ServicioExtraUpdateSchema = z.object({
+  body: ServicioExtraBodySchema.partial(),
 });

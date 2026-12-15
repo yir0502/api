@@ -5,6 +5,7 @@ import { LealtadService, esErrorColumnaOpcionalLealtad } from './lealtad.service
 import { MovimientosService } from './movimientos.service';
 import { EventoWhatsappPedido, WhatsappService } from './whatsapp.service';
 import { fechaCortaLocal, fechaISOLocal } from '../lib/fecha';
+import { PedidoExtraAplicado, esErrorTablaOColumnaFaltante } from './servicios-extras.service';
 
 export type MetodoPagoPedido = 'efectivo' | 'transferencia' | 'tarjeta' | 'mercado_pago' | 'otro';
 
@@ -21,6 +22,8 @@ export interface CrearPedidoInput {
   metodo_pago?: MetodoPagoPedido | null;
   categoria_ingreso_id?: string | null;
   omitir_whatsapp?: boolean;
+  kilos_base?: number | null;
+  extras_aplicados?: PedidoExtraAplicado[];
 }
 
 export interface ActualizarPedidoInput {
@@ -40,6 +43,8 @@ export interface ActualizarPedidoInput {
   metodo_pago?: MetodoPagoPedido | null;
   categoria_ingreso_id?: string | null;
   omitir_whatsapp?: boolean;
+  kilos_base?: number | null;
+  extras_aplicados?: PedidoExtraAplicado[];
 }
 
 export const SUPABASE_BATCH_SIZE = 1000;
@@ -933,8 +938,14 @@ export class PedidosService {
       .select()
       .single();
 
-    if (error && esErrorColumnaOpcionalLealtad(error)) {
-      const { fecha_promo_canjeada: _omit, monedero_ganado: _omit2, ...fallbackInsert } = dataToInsert;
+    if (error && (esErrorColumnaOpcionalLealtad(error) || esErrorTablaOColumnaFaltante(error))) {
+      const {
+        fecha_promo_canjeada: _omit,
+        monedero_ganado: _omit2,
+        kilos_base: _omit3,
+        extras_aplicados: _omit4,
+        ...fallbackInsert
+      } = dataToInsert;
       const retry = await supabaseAdmin
         .from('pedidos')
         .insert(fallbackInsert)
@@ -1101,8 +1112,14 @@ export class PedidosService {
       .select()
       .single();
 
-    if (error && esErrorColumnaOpcionalLealtad(error)) {
-      const { monedero_ganado: _m, fecha_promo_canjeada: _f, ...fallbackUpdates } = dbUpdates;
+    if (error && (esErrorColumnaOpcionalLealtad(error) || esErrorTablaOColumnaFaltante(error))) {
+      const {
+        monedero_ganado: _m,
+        fecha_promo_canjeada: _f,
+        kilos_base: _k,
+        extras_aplicados: _e,
+        ...fallbackUpdates
+      } = dbUpdates;
       const retry = await supabaseAdmin
         .from('pedidos')
         .update(fallbackUpdates)
