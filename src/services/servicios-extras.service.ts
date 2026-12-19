@@ -15,11 +15,36 @@ const MAX_DESC_LEN = 160;
 const MAX_ICONO_LEN = 40;
 
 const SELECT_REGLAS_COLUMNS = 'id, org_id, categoria, activo, cargo_extra, created_at, updated_at';
-const SELECT_EXTRAS_COLUMNS =
+const SELECT_EXTRAS_COLUMNS_BASE =
   'id, org_id, nombre, descripcion, tipo_cobro, precio, icono, orden, activo, disponible_cliente, created_at, updated_at';
+const SELECT_EXTRAS_COLUMNS_EXT =
+  'id, org_id, nombre, descripcion, tipo_cobro, precio, icono, orden, activo, disponible_cliente, etapa_limite_cliente, requiere_direccion, created_at, updated_at';
 
 export const TIPOS_COBRO_EXTRA = ['fijo', 'kg'] as const;
 export type TipoCobroExtra = (typeof TIPOS_COBRO_EXTRA)[number];
+
+export const ETAPAS_LIMITE_EXTRA = ['recibido', 'listo'] as const;
+export type EtapaLimiteExtra = (typeof ETAPAS_LIMITE_EXTRA)[number];
+
+const ESTADOS_ACTIVOS_EXTRA_LISTO: ReadonlySet<string> = new Set([
+  'recibido',
+  'lavando',
+  'secando',
+  'doblando',
+  'listo',
+  'en_proceso',
+]);
+
+export function extraEditableEnEstado(
+  etapaLimite: EtapaLimiteExtra,
+  estadoPedido: string | null | undefined
+): boolean {
+  const est = typeof estadoPedido === 'string' ? estadoPedido.trim().toLowerCase() : '';
+  if (etapaLimite === 'listo') {
+    return ESTADOS_ACTIVOS_EXTRA_LISTO.has(est);
+  }
+  return est === 'recibido';
+}
 
 export interface ExpressReglaCategoria {
   id?: string;
@@ -48,6 +73,8 @@ export interface ServicioExtraCatalogo {
   orden: number;
   activo: boolean;
   disponible_cliente: boolean;
+  etapa_limite_cliente: EtapaLimiteExtra;
+  requiere_direccion: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -61,6 +88,8 @@ export interface ServicioExtraCreateInput {
   orden?: number;
   activo?: boolean;
   disponible_cliente?: boolean;
+  etapa_limite_cliente?: EtapaLimiteExtra;
+  requiere_direccion?: boolean;
 }
 
 export type ServicioExtraUpdateInput = Partial<ServicioExtraCreateInput>;
@@ -72,6 +101,7 @@ export interface PedidoExtraAplicado {
   precio_unitario: number;
   cantidad_kg?: number | null;
   monto: number;
+  requiere_direccion?: boolean;
   origen?: 'admin' | 'cliente';
   agregado_at?: string | null;
 }
@@ -92,6 +122,32 @@ export const SERVICIOS_EXTRAS_BASE: ReadonlyArray<ServicioExtraCreateInput> = [
     orden: 10,
     activo: true,
     disponible_cliente: true,
+    etapa_limite_cliente: 'recibido',
+    requiere_direccion: false,
+  },
+  {
+    nombre: 'Servicio a domicilio (Entrega)',
+    descripcion: 'Llevamos tu ropa limpia y doblada hasta la puerta de tu domicilio.',
+    tipo_cobro: 'fijo',
+    precio: 25,
+    icono: 'local_shipping',
+    orden: 20,
+    activo: true,
+    disponible_cliente: true,
+    etapa_limite_cliente: 'listo',
+    requiere_direccion: true,
+  },
+  {
+    nombre: 'Recolección a domicilio',
+    descripcion: 'Recogemos tus prendas directamente en tu domicilio.',
+    tipo_cobro: 'fijo',
+    precio: 15,
+    icono: 'two_wheeler',
+    orden: 30,
+    activo: true,
+    disponible_cliente: false,
+    etapa_limite_cliente: 'recibido',
+    requiere_direccion: true,
   },
 ];
 
@@ -153,6 +209,11 @@ function mapearFilaExtra(raw: unknown): ServicioExtraCatalogo {
   }
   const tipoRaw = typeof raw.tipo_cobro === 'string' ? raw.tipo_cobro.trim().toLowerCase() : 'fijo';
   const tipoCobro: TipoCobroExtra = tipoRaw === 'kg' ? 'kg' : 'fijo';
+  const etapaRaw =
+    typeof raw.etapa_limite_cliente === 'string'
+      ? raw.etapa_limite_cliente.trim().toLowerCase()
+      : 'recibido';
+  const etapaLimite: EtapaLimiteExtra = etapaRaw === 'listo' ? 'listo' : 'recibido';
   const ordenNum = Number(raw.orden);
   const orden = Number.isFinite(ordenNum) && ordenNum >= 0 ? Math.floor(ordenNum) : 0;
 
@@ -174,6 +235,9 @@ function mapearFilaExtra(raw: unknown): ServicioExtraCatalogo {
     activo: typeof raw.activo === 'boolean' ? raw.activo : true,
     disponible_cliente:
       typeof raw.disponible_cliente === 'boolean' ? raw.disponible_cliente : false,
+    etapa_limite_cliente: etapaLimite,
+    requiere_direccion:
+      typeof raw.requiere_direccion === 'boolean' ? raw.requiere_direccion : false,
     created_at: typeof raw.created_at === 'string' ? raw.created_at : '',
     updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : '',
   };
@@ -219,6 +283,17 @@ function validarTipoCobroExtra(valor: unknown): TipoCobroExtra {
   return valor;
 }
 
+function validarEtapaLimiteExtra(valor: unknown): EtapaLimiteExtra {
+  if (valor === undefined) return 'recibido';
+  if (valor !== 'recibido' && valor !== 'listo') {
+    throw new ServiciosValidationError(
+      400,
+      'La etapa límite para clientes debe ser recibido o listo.'
+    );
+  }
+  return valor;
+}
+
 function validarPrecioExtra(valor: unknown): number {
   if (typeof valor !== 'number' || !Number.isFinite(valor) || valor < 0) {
     throw new ServiciosValidationError(
@@ -260,7 +335,6 @@ export function extraerKilosDeDescripcion(descripcion: string | null | undefined
 
   let total = 0;
   for (const seg of segmentos) {
-    // Ignorar aclaraciones como "(mín. 3 kg)" para no duplicar el peso capturado
     const limpio = seg.replace(/\(\s*m[ií]n\.?[^)]*\)/gi, '');
     const re = /(\d+(?:\.\d+)?)\s*k(?:g|ilos?|gs)\b/gi;
     let match: RegExpExecArray | null;
@@ -324,6 +398,9 @@ export function normalizarExtrasAplicados(raw: unknown): PedidoExtraAplicado[] {
       precio_unitario,
       cantidad_kg,
       monto,
+      ...(typeof item.requiere_direccion === 'boolean'
+        ? { requiere_direccion: item.requiere_direccion }
+        : {}),
       origen,
       agregado_at: typeof item.agregado_at === 'string' ? item.agregado_at : null,
     });
@@ -331,7 +408,9 @@ export function normalizarExtrasAplicados(raw: unknown): PedidoExtraAplicado[] {
   return salida;
 }
 
-export function formatExtraEtiqueta(extra: Pick<PedidoExtraAplicado, 'nombre' | 'tipo_cobro' | 'cantidad_kg'>): string {
+export function formatExtraEtiqueta(
+  extra: Pick<PedidoExtraAplicado, 'nombre' | 'tipo_cobro' | 'cantidad_kg'>
+): string {
   const nombre = extra.nombre.trim();
   if (extra.tipo_cobro === 'kg' && extra.cantidad_kg && extra.cantidad_kg > 0) {
     return `+ ${nombre} (${extra.cantidad_kg} kg)`;
@@ -504,19 +583,23 @@ export class ServiciosExtrasService {
       'disponible_cliente'
     );
 
-    let query = supabaseAdmin
-      .from('servicios_extras')
-      .select(SELECT_EXTRAS_COLUMNS)
-      .eq('org_id', orgLimpia);
+    const construir = (cols: string) => {
+      let query = supabaseAdmin.from('servicios_extras').select(cols).eq('org_id', orgLimpia);
+      if (activo !== undefined) query = query.eq('activo', activo);
+      if (disponibleCliente !== undefined) query = query.eq('disponible_cliente', disponibleCliente);
+      return query;
+    };
 
-    if (activo !== undefined) {
-      query = query.eq('activo', activo);
-    }
-    if (disponibleCliente !== undefined) {
-      query = query.eq('disponible_cliente', disponibleCliente);
+    const first = await construir(SELECT_EXTRAS_COLUMNS_EXT);
+    let data: unknown = first.data;
+    let error = first.error;
+
+    if (error && esErrorTablaOColumnaFaltante(error)) {
+      const fallback = await construir(SELECT_EXTRAS_COLUMNS_BASE);
+      data = fallback.data;
+      error = fallback.error;
     }
 
-    const { data, error } = await query;
     if (error) {
       if (esErrorTablaOColumnaFaltante(error)) {
         return [];
@@ -542,22 +625,43 @@ export class ServiciosExtrasService {
     const activo = input.activo === undefined ? true : Boolean(input.activo);
     const disponibleCliente =
       input.disponible_cliente === undefined ? false : Boolean(input.disponible_cliente);
+    const etapaLimite = validarEtapaLimiteExtra(input.etapa_limite_cliente);
+    const requiereDireccion = Boolean(input.requiere_direccion);
 
-    const { data, error } = await supabaseAdmin
+    const baseRow = {
+      org_id: orgLimpia,
+      nombre,
+      descripcion,
+      tipo_cobro: tipoCobro,
+      precio,
+      icono,
+      orden,
+      activo,
+      disponible_cliente: disponibleCliente,
+    };
+
+    const first = await supabaseAdmin
       .from('servicios_extras')
       .insert({
-        org_id: orgLimpia,
-        nombre,
-        descripcion,
-        tipo_cobro: tipoCobro,
-        precio,
-        icono,
-        orden,
-        activo,
-        disponible_cliente: disponibleCliente,
+        ...baseRow,
+        etapa_limite_cliente: etapaLimite,
+        requiere_direccion: requiereDireccion,
       })
-      .select(SELECT_EXTRAS_COLUMNS)
+      .select(SELECT_EXTRAS_COLUMNS_EXT)
       .single();
+
+    let data: unknown = first.data;
+    let error = first.error;
+
+    if (error && esErrorTablaOColumnaFaltante(error)) {
+      const retry = await supabaseAdmin
+        .from('servicios_extras')
+        .insert(baseRow)
+        .select(SELECT_EXTRAS_COLUMNS_BASE)
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       if (esErrorUnicidadPostgres(error)) {
@@ -566,7 +670,7 @@ export class ServiciosExtrasService {
       if (esErrorTablaOColumnaFaltante(error)) {
         throw new ServiciosValidationError(
           400,
-          'Falta aplicar la migración SQL 005_express_y_servicios_extras.sql en la base de datos.'
+          'Falta aplicar las migraciones SQL 005/006 en la base de datos.'
         );
       }
       throw error;
@@ -583,12 +687,28 @@ export class ServiciosExtrasService {
     const orgLimpia = validarOrgId(orgId);
     const idLimpio = validarExtraId(id);
 
-    const { data: existenteRaw, error: fetchErr } = await supabaseAdmin
+    const firstFetch = await supabaseAdmin
       .from('servicios_extras')
-      .select(SELECT_EXTRAS_COLUMNS)
+      .select(SELECT_EXTRAS_COLUMNS_EXT)
       .eq('id', idLimpio)
       .eq('org_id', orgLimpia)
       .maybeSingle();
+
+    let existenteRaw: unknown = firstFetch.data;
+    let fetchErr = firstFetch.error;
+    let soportaExt = true;
+
+    if (fetchErr && esErrorTablaOColumnaFaltante(fetchErr)) {
+      soportaExt = false;
+      const retryFetch = await supabaseAdmin
+        .from('servicios_extras')
+        .select(SELECT_EXTRAS_COLUMNS_BASE)
+        .eq('id', idLimpio)
+        .eq('org_id', orgLimpia)
+        .maybeSingle();
+      existenteRaw = retryFetch.data;
+      fetchErr = retryFetch.error;
+    }
 
     if (fetchErr) throw fetchErr;
     if (!existenteRaw) {
@@ -596,33 +716,69 @@ export class ServiciosExtrasService {
     }
 
     const existente = mapearFilaExtra(existenteRaw);
+    const baseUpdate = {
+      nombre: input.nombre !== undefined ? validarNombreExtra(input.nombre) : existente.nombre,
+      descripcion:
+        input.descripcion !== undefined
+          ? validarDescripcionExtra(input.descripcion)
+          : existente.descripcion,
+      tipo_cobro:
+        input.tipo_cobro !== undefined
+          ? validarTipoCobroExtra(input.tipo_cobro)
+          : existente.tipo_cobro,
+      precio: input.precio !== undefined ? validarPrecioExtra(input.precio) : existente.precio,
+      icono: input.icono !== undefined ? validarIconoExtra(input.icono) : existente.icono,
+      orden: input.orden !== undefined ? validarOrdenExtra(input.orden) : existente.orden,
+      activo: input.activo !== undefined ? Boolean(input.activo) : existente.activo,
+      disponible_cliente:
+        input.disponible_cliente !== undefined
+          ? Boolean(input.disponible_cliente)
+          : existente.disponible_cliente,
+      updated_at: new Date().toISOString(),
+    };
 
-    const { data: actualizadoRaw, error: updateErr } = await supabaseAdmin
-      .from('servicios_extras')
-      .update({
-        nombre: input.nombre !== undefined ? validarNombreExtra(input.nombre) : existente.nombre,
-        descripcion:
-          input.descripcion !== undefined
-            ? validarDescripcionExtra(input.descripcion)
-            : existente.descripcion,
-        tipo_cobro:
-          input.tipo_cobro !== undefined
-            ? validarTipoCobroExtra(input.tipo_cobro)
-            : existente.tipo_cobro,
-        precio: input.precio !== undefined ? validarPrecioExtra(input.precio) : existente.precio,
-        icono: input.icono !== undefined ? validarIconoExtra(input.icono) : existente.icono,
-        orden: input.orden !== undefined ? validarOrdenExtra(input.orden) : existente.orden,
-        activo: input.activo !== undefined ? Boolean(input.activo) : existente.activo,
-        disponible_cliente:
-          input.disponible_cliente !== undefined
-            ? Boolean(input.disponible_cliente)
-            : existente.disponible_cliente,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', idLimpio)
-      .eq('org_id', orgLimpia)
-      .select(SELECT_EXTRAS_COLUMNS)
-      .maybeSingle();
+    const extUpdate = {
+      ...baseUpdate,
+      etapa_limite_cliente:
+        input.etapa_limite_cliente !== undefined
+          ? validarEtapaLimiteExtra(input.etapa_limite_cliente)
+          : existente.etapa_limite_cliente,
+      requiere_direccion:
+        input.requiere_direccion !== undefined
+          ? Boolean(input.requiere_direccion)
+          : existente.requiere_direccion,
+    };
+
+    const firstUpd = soportaExt
+      ? await supabaseAdmin
+          .from('servicios_extras')
+          .update(extUpdate)
+          .eq('id', idLimpio)
+          .eq('org_id', orgLimpia)
+          .select(SELECT_EXTRAS_COLUMNS_EXT)
+          .maybeSingle()
+      : await supabaseAdmin
+          .from('servicios_extras')
+          .update(baseUpdate)
+          .eq('id', idLimpio)
+          .eq('org_id', orgLimpia)
+          .select(SELECT_EXTRAS_COLUMNS_BASE)
+          .maybeSingle();
+
+    let actualizadoRaw: unknown = firstUpd.data;
+    let updateErr = firstUpd.error;
+
+    if (updateErr && esErrorTablaOColumnaFaltante(updateErr)) {
+      const retryUpd = await supabaseAdmin
+        .from('servicios_extras')
+        .update(baseUpdate)
+        .eq('id', idLimpio)
+        .eq('org_id', orgLimpia)
+        .select(SELECT_EXTRAS_COLUMNS_BASE)
+        .maybeSingle();
+      actualizadoRaw = retryUpd.data;
+      updateErr = retryUpd.error;
+    }
 
     if (updateErr) {
       if (esErrorUnicidadPostgres(updateErr)) {
@@ -661,7 +817,7 @@ export class ServiciosExtrasService {
     const existentes = await this.listarExtras(orgLimpia);
     const claves = new Set(existentes.map((e) => e.nombre.trim().toLowerCase()));
 
-    const faltantes = SERVICIOS_EXTRAS_BASE.filter(
+    const faltantesExt = SERVICIOS_EXTRAS_BASE.filter(
       (base) => !claves.has(base.nombre.trim().toLowerCase())
     ).map((base) => ({
       org_id: orgLimpia,
@@ -673,9 +829,11 @@ export class ServiciosExtrasService {
       orden: base.orden ?? 0,
       activo: base.activo ?? true,
       disponible_cliente: base.disponible_cliente ?? false,
+      etapa_limite_cliente: base.etapa_limite_cliente ?? 'recibido',
+      requiere_direccion: Boolean(base.requiere_direccion),
     }));
 
-    if (faltantes.length === 0) {
+    if (faltantesExt.length === 0) {
       return {
         inserted: 0,
         skipped: SERVICIOS_EXTRAS_BASE.length,
@@ -683,16 +841,31 @@ export class ServiciosExtrasService {
       };
     }
 
-    const { data: insertadosRaw, error } = await supabaseAdmin
+    const first = await supabaseAdmin
       .from('servicios_extras')
-      .insert(faltantes)
-      .select(SELECT_EXTRAS_COLUMNS);
+      .insert(faltantesExt)
+      .select(SELECT_EXTRAS_COLUMNS_EXT);
+
+    let insertadosRaw: unknown = first.data;
+    let error = first.error;
+
+    if (error && esErrorTablaOColumnaFaltante(error)) {
+      const faltantesBase = faltantesExt.map(
+        ({ etapa_limite_cliente: _e, requiere_direccion: _r, ...rest }) => rest
+      );
+      const retry = await supabaseAdmin
+        .from('servicios_extras')
+        .insert(faltantesBase)
+        .select(SELECT_EXTRAS_COLUMNS_BASE);
+      insertadosRaw = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       if (esErrorTablaOColumnaFaltante(error)) {
         throw new ServiciosValidationError(
           400,
-          'Falta aplicar la migración SQL 005_express_y_servicios_extras.sql en la base de datos.'
+          'Falta aplicar las migraciones SQL 005/006 en la base de datos.'
         );
       }
       if (esErrorUnicidadPostgres(error)) {
@@ -704,7 +877,7 @@ export class ServiciosExtrasService {
     const insertados = Array.isArray(insertadosRaw) ? insertadosRaw.map(mapearFilaExtra) : [];
     return {
       inserted: insertados.length,
-      skipped: SERVICIOS_EXTRAS_BASE.length - faltantes.length,
+      skipped: SERVICIOS_EXTRAS_BASE.length - faltantesExt.length,
       extras: ordenarExtras([...existentes, ...insertados]),
     };
   }

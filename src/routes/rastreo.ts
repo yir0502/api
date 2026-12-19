@@ -7,6 +7,7 @@ import {
   ServiciosExtrasService,
   calcularMontoExtra,
   esErrorTablaOColumnaFaltante,
+  extraEditableEnEstado,
   extraerKilosDeDescripcion,
   normalizarExtrasAplicados,
   reconciliarDescripcionConExtras,
@@ -16,6 +17,7 @@ const r = Router();
 
 const ORG_ID_PATTERN = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_DIRECCION_LEN = 240;
 
 const SELECT_PEDIDO_RASTREO_BASE = `
   id, org_id, folio, estado, descripcion, monto_total, saldo_pendiente,
@@ -25,13 +27,20 @@ const SELECT_PEDIDO_RASTREO_BASE = `
 const SELECT_PEDIDO_RASTREO_EXT = `
   id, org_id, folio, estado, descripcion, monto_total, saldo_pendiente,
   fecha_entrega_estimada, descuento_aplicado, promo_canjeada,
+  kilos_base, extras_aplicados, direccion_entrega,
+  clientes(id, nombre, direccion, apto_promociones, monedero, contador_servicios)
+`;
+const SELECT_PEDIDO_RASTREO_V1 = `
+  id, org_id, folio, estado, descripcion, monto_total, saldo_pendiente,
+  fecha_entrega_estimada, descuento_aplicado, promo_canjeada,
   kilos_base, extras_aplicados,
-  clientes(id, nombre, apto_promociones, monedero, contador_servicios)
+  clientes(id, nombre, direccion, apto_promociones, monedero, contador_servicios)
 `;
 
 interface ClienteRastreoRow {
   id: string;
   nombre: string | null;
+  direccion?: string | null;
   apto_promociones: boolean | null;
   monedero: number | string | null;
   contador_servicios: number | string | null;
@@ -50,6 +59,7 @@ interface PedidoRastreoRow {
   promo_canjeada: boolean | null;
   kilos_base?: number | string | null;
   extras_aplicados?: unknown;
+  direccion_entrega?: string | null;
   clientes: ClienteRastreoRow | ClienteRastreoRow[] | null;
 }
 
@@ -62,6 +72,11 @@ class HttpStatusError extends Error {
 function round2(valor: number): number {
   const redondeado = Math.round(valor * 100) / 100;
   return redondeado === 0 ? 0 : redondeado;
+}
+
+function extraerClienteRow(raw: ClienteRastreoRow | ClienteRastreoRow[] | null | undefined): ClienteRastreoRow | null {
+  if (!raw) return null;
+  return Array.isArray(raw) ? (raw[0] ?? null) : raw;
 }
 
 async function resolverOrgPorFolioUnico(folioRaw: string): Promise<string> {
@@ -104,14 +119,25 @@ async function buscarPedidoRastreo(orgId: string, folioNorm: string): Promise<Pe
   let error = first.error;
 
   if (error && esErrorTablaOColumnaFaltante(error)) {
-    const fallback = await supabaseAdmin
+    const v1 = await supabaseAdmin
       .from('pedidos')
-      .select(SELECT_PEDIDO_RASTREO_BASE)
+      .select(SELECT_PEDIDO_RASTREO_V1)
       .eq('org_id', orgId.toLowerCase())
       .ilike('folio', escapeLike(folioNorm))
       .maybeSingle();
-    data = fallback.data;
-    error = fallback.error;
+    data = v1.data;
+    error = v1.error;
+
+    if (error && esErrorTablaOColumnaFaltante(error)) {
+      const base = await supabaseAdmin
+        .from('pedidos')
+        .select(SELECT_PEDIDO_RASTREO_BASE)
+        .eq('org_id', orgId.toLowerCase())
+        .ilike('folio', escapeLike(folioNorm))
+        .maybeSingle();
+      data = base.data;
+      error = base.error;
+    }
   }
 
   if (error) throw error;
@@ -129,24 +155,16 @@ async function obtenerDetalleRastreo(orgId: string, folioRaw: string) {
     throw new HttpStatusError(404, 'Pedido no encontrado');
   }
 
-  let clienteData = {
-    nombre: 'Cliente',
-    apto_promociones: false,
-    monedero: 0,
-    contador_servicios: 0,
+  const clienteRaw = extraerClienteRow(pedido.clientes);
+  const clienteData = {
+    nombre: clienteRaw?.nombre || 'Cliente',
+    direccion: typeof clienteRaw?.direccion === 'string' && clienteRaw.direccion.trim()
+      ? clienteRaw.direccion.trim()
+      : null,
+    apto_promociones: clienteRaw?.apto_promociones ?? false,
+    monedero: Number(clienteRaw?.monedero) || 0,
+    contador_servicios: Number(clienteRaw?.contador_servicios) || 0,
   };
-
-  if (pedido.clientes) {
-    const raw = Array.isArray(pedido.clientes) ? pedido.clientes[0] : pedido.clientes;
-    if (raw) {
-      clienteData = {
-        nombre: raw.nombre || 'Cliente',
-        apto_promociones: raw.apto_promociones ?? false,
-        monedero: Number(raw.monedero) || 0,
-        contador_servicios: Number(raw.contador_servicios) || 0,
-      };
-    }
-  }
 
   const [evidenciasRes, extrasCliente] = await Promise.all([
     supabaseAdmin
@@ -171,6 +189,7 @@ async function obtenerDetalleRastreo(orgId: string, folioRaw: string) {
   const extrasDisponibles = extrasCliente.map((extra) => {
     const aplicado = extrasAplicadosMap.get(extra.id);
     const calc = calcularMontoExtra(extra, kilosBase);
+    const puedeEditar = extraEditableEnEstado(extra.etapa_limite_cliente, pedido.estado);
     return {
       id: extra.id,
       nombre: extra.nombre,
@@ -178,6 +197,9 @@ async function obtenerDetalleRastreo(orgId: string, folioRaw: string) {
       tipo_cobro: extra.tipo_cobro,
       precio: extra.precio,
       icono: extra.icono,
+      etapa_limite_cliente: extra.etapa_limite_cliente,
+      requiere_direccion: extra.requiere_direccion,
+      puede_editar: puedeEditar,
       aplicado: Boolean(aplicado),
       aplicable: Boolean(aplicado) || calc.aplicable,
       monto_calculado: aplicado ? aplicado.monto : calc.monto,
@@ -186,8 +208,15 @@ async function obtenerDetalleRastreo(orgId: string, folioRaw: string) {
     };
   });
 
+  const direccionPedido =
+    typeof pedido.direccion_entrega === 'string' && pedido.direccion_entrega.trim()
+      ? pedido.direccion_entrega.trim()
+      : null;
+
   const primerNombre = clienteData.nombre.split(' ')[0];
   const tieneDescuentoActivo = Boolean(pedido.promo_canjeada && Number(pedido.descuento_aplicado) > 0);
+  const puedeEditarAlguno =
+    pedido.estado === 'recibido' || extrasDisponibles.some((e) => e.puede_editar);
 
   return {
     org_id: pedido.org_id,
@@ -201,8 +230,10 @@ async function obtenerDetalleRastreo(orgId: string, folioRaw: string) {
     descuento_aplicado: pedido.descuento_aplicado,
     promo_canjeada: tieneDescuentoActivo,
     fotos: evidencias || [],
-    puede_editar_extras: pedido.estado === 'recibido',
+    puede_editar_extras: puedeEditarAlguno,
     kilos_base: kilosBase,
+    direccion_entrega: direccionPedido,
+    direccion_cliente: clienteData.direccion,
     extras_aplicados: extrasAplicados,
     extras_disponibles: extrasDisponibles,
     lealtad: LealtadService.construirInfoLealtadPublica(clienteData, {
@@ -228,12 +259,28 @@ async function toggleExtraEnRastreo(
   if (!body || typeof body !== 'object') {
     throw new HttpStatusError(400, 'Solicitud inválida.');
   }
-  const { extra_id, habilitado } = body as { extra_id?: unknown; habilitado?: unknown };
+  const { extra_id, habilitado, direccion_entrega } = body as {
+    extra_id?: unknown;
+    habilitado?: unknown;
+    direccion_entrega?: unknown;
+  };
   if (typeof extra_id !== 'string' || !UUID_RE.test(extra_id.trim())) {
     throw new HttpStatusError(400, 'El identificador del servicio extra es inválido.');
   }
   if (typeof habilitado !== 'boolean') {
     throw new HttpStatusError(400, 'Debes indicar si deseas habilitar o deshabilitar el servicio extra.');
+  }
+
+  let direccionBody: string | null = null;
+  if (direccion_entrega !== undefined && direccion_entrega !== null) {
+    if (typeof direccion_entrega !== 'string') {
+      throw new HttpStatusError(400, 'La dirección de entrega es inválida.');
+    }
+    const limpia = direccion_entrega.trim();
+    if (limpia.length > MAX_DIRECCION_LEN) {
+      throw new HttpStatusError(400, 'La dirección no puede exceder 240 caracteres.');
+    }
+    direccionBody = limpia || null;
   }
 
   const extraId = extra_id.trim();
@@ -242,12 +289,11 @@ async function toggleExtraEnRastreo(
     throw new HttpStatusError(404, 'Pedido no encontrado');
   }
 
-  if (pedido.estado !== 'recibido') {
-    throw new HttpStatusError(
-      409,
-      'Los servicios extra solo pueden modificarse mientras tu pedido está en recepción (antes de iniciar lavado).'
-    );
-  }
+  const clienteRaw = extraerClienteRow(pedido.clientes);
+  const clienteDireccion =
+    typeof clienteRaw?.direccion === 'string' && clienteRaw.direccion.trim()
+      ? clienteRaw.direccion.trim()
+      : null;
 
   const extrasActuales = normalizarExtrasAplicados(pedido.extras_aplicados);
   const kilosCol = Number(pedido.kilos_base);
@@ -259,17 +305,66 @@ async function toggleExtraEnRastreo(
   const extrasCatalogo = await ServiciosExtrasService.listarExtras(pedido.org_id);
   const extraCatalogo = extrasCatalogo.find((e) => e.id === extraId);
 
+  const etapaLimite = extraCatalogo?.etapa_limite_cliente ?? 'recibido';
+  if (!extraEditableEnEstado(etapaLimite, pedido.estado)) {
+    throw new HttpStatusError(
+      409,
+      etapaLimite === 'listo'
+        ? 'Este servicio ya no puede modificarse porque tu pedido fue entregado o cancelado.'
+        : 'Este servicio extra solo puede modificarse mientras tu pedido está en recepción (antes de iniciar lavado).'
+    );
+  }
+
   let extrasNuevos: PedidoExtraAplicado[] = extrasActuales;
   let deltaMonto = 0;
   let mensaje = '';
+  let direccionFinal: string | null | undefined = undefined;
 
   if (habilitado) {
     if (!extraCatalogo || !extraCatalogo.activo || !extraCatalogo.disponible_cliente) {
       throw new HttpStatusError(404, 'Este servicio extra no está disponible para clientes.');
     }
 
+    const direccionResuelta =
+      direccionBody ??
+      (typeof pedido.direccion_entrega === 'string' && pedido.direccion_entrega.trim()
+        ? pedido.direccion_entrega.trim()
+        : null) ??
+      clienteDireccion;
+
+    if (extraCatalogo.requiere_direccion && !direccionResuelta) {
+      throw new HttpStatusError(
+        400,
+        'Por favor ingresa la dirección y referencias para el servicio a domicilio.'
+      );
+    }
+
     const yaAplicado = extrasActuales.find((e) => e.id === extraId);
     if (yaAplicado) {
+      if (
+        extraCatalogo.requiere_direccion &&
+        direccionBody &&
+        direccionBody !== (pedido.direccion_entrega ?? '').trim()
+      ) {
+        const { error: dirErr } = await supabaseAdmin
+          .from('pedidos')
+          .update({ direccion_entrega: direccionBody })
+          .eq('id', pedido.id)
+          .eq('org_id', pedido.org_id);
+        if (dirErr && !esErrorTablaOColumnaFaltante(dirErr)) throw dirErr;
+        if (clienteRaw?.id && !clienteDireccion) {
+          await supabaseAdmin
+            .from('clientes')
+            .update({ direccion: direccionBody })
+            .eq('id', clienteRaw.id)
+            .eq('org_id', pedido.org_id);
+        }
+        return {
+          ok: true,
+          mensaje: 'Dirección de entrega actualizada.',
+          detalle: await obtenerDetalleRastreo(orgId, folioNorm),
+        };
+      }
       return {
         ok: true,
         mensaje: `"${extraCatalogo.nombre}" ya está agregado a tu pedido.`,
@@ -292,11 +387,15 @@ async function toggleExtraEnRastreo(
       precio_unitario: extraCatalogo.precio,
       cantidad_kg: calc.cantidad_kg,
       monto: calc.monto,
+      requiere_direccion: extraCatalogo.requiere_direccion,
       origen: 'cliente',
       agregado_at: new Date().toISOString(),
     };
     extrasNuevos = [...extrasActuales, nuevoExtra];
     deltaMonto = calc.monto;
+    if (extraCatalogo.requiere_direccion && direccionResuelta) {
+      direccionFinal = direccionResuelta;
+    }
     mensaje = `Se agregó "${extraCatalogo.nombre}" (+$${calc.monto.toFixed(2)} MXN) a tu pedido.`;
   } else {
     const existente = extrasActuales.find((e) => e.id === extraId);
@@ -319,6 +418,16 @@ async function toggleExtraEnRastreo(
 
     extrasNuevos = extrasActuales.filter((e) => e.id !== extraId);
     deltaMonto = -existente.monto;
+
+    const sigueConDireccion = extrasNuevos.some((ex) => {
+      if (ex.requiere_direccion) return true;
+      const cat = extrasCatalogo.find((c) => c.id === ex.id);
+      return Boolean(cat?.requiere_direccion);
+    });
+    if (!sigueConDireccion && (existente.requiere_direccion || extraCatalogo?.requiere_direccion)) {
+      direccionFinal = null;
+    }
+
     mensaje = `Se retiró "${existente.nombre}" de tu pedido.`;
   }
 
@@ -335,26 +444,47 @@ async function toggleExtraEnRastreo(
     extrasNuevos
   );
 
-  const { error: updateError } = await supabaseAdmin
+  const updatePayload: Record<string, unknown> = {
+    monto_total: nuevoTotal,
+    saldo_pendiente: nuevoSaldo,
+    descripcion: nuevaDescripcion,
+    extras_aplicados: extrasNuevos,
+    ...(kilosBase > 0 ? { kilos_base: kilosBase } : {}),
+    ...(direccionFinal !== undefined ? { direccion_entrega: direccionFinal } : {}),
+  };
+
+  let { error: updateError } = await supabaseAdmin
     .from('pedidos')
-    .update({
-      monto_total: nuevoTotal,
-      saldo_pendiente: nuevoSaldo,
-      descripcion: nuevaDescripcion,
-      extras_aplicados: extrasNuevos,
-      ...(kilosBase > 0 ? { kilos_base: kilosBase } : {}),
-    })
+    .update(updatePayload)
     .eq('id', pedido.id)
     .eq('org_id', pedido.org_id);
+
+  if (updateError && esErrorTablaOColumnaFaltante(updateError) && 'direccion_entrega' in updatePayload) {
+    const { direccion_entrega: _d, ...sinDir } = updatePayload;
+    const retry = await supabaseAdmin
+      .from('pedidos')
+      .update(sinDir)
+      .eq('id', pedido.id)
+      .eq('org_id', pedido.org_id);
+    updateError = retry.error;
+  }
 
   if (updateError) {
     if (esErrorTablaOColumnaFaltante(updateError)) {
       throw new HttpStatusError(
         503,
-        'Esta función requiere aplicar la migración 005 en la base de datos.'
+        'Esta función requiere aplicar las migraciones 005 y 006 en la base de datos.'
       );
     }
     throw updateError;
+  }
+
+  if (direccionFinal && clienteRaw?.id && !clienteDireccion) {
+    await supabaseAdmin
+      .from('clientes')
+      .update({ direccion: direccionFinal })
+      .eq('id', clienteRaw.id)
+      .eq('org_id', pedido.org_id);
   }
 
   return {

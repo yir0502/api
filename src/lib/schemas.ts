@@ -26,6 +26,7 @@ const PedidoExtraAplicadoSchema = z.object({
   precio_unitario: z.number().min(0),
   cantidad_kg: z.number().min(0).optional().nullable(),
   monto: z.number().min(0),
+  requiere_direccion: z.boolean().optional(),
   origen: z.enum(['admin', 'cliente']).optional(),
   agregado_at: z.string().optional().nullable(),
 });
@@ -45,6 +46,7 @@ export const PedidoSchema = z.object({
     omitir_whatsapp: z.boolean().optional(),
     kilos_base: z.number().min(0).optional().nullable(),
     extras_aplicados: z.array(PedidoExtraAplicadoSchema).optional(),
+    direccion_entrega: z.string().trim().max(240).optional().nullable(),
   })
 });
 
@@ -63,6 +65,7 @@ export const PedidoUpdateSchema = z.object({
     omitir_whatsapp: z.boolean().optional(),
     kilos_base: z.number().min(0).optional().nullable(),
     extras_aplicados: z.array(PedidoExtraAplicadoSchema).optional(),
+    direccion_entrega: z.string().trim().max(240).optional().nullable(),
   })
 });
 
@@ -93,6 +96,7 @@ export const TipoCobroServicioSchema = z.enum(['kg', 'pieza', 'par']);
 export const ExpressModoSchema = z.enum(['heredar', 'personalizado', 'no_aplica']);
 
 export const TipoCobroExtraSchema = z.enum(['fijo', 'kg']);
+export const EtapaLimiteExtraSchema = z.enum(['recibido', 'listo']);
 
 const ServicioBodySchema = z.object({
   nombre: z.string().trim().min(1).max(80),
@@ -140,6 +144,8 @@ const ServicioExtraBodySchema = z.object({
   orden: z.number().int().min(0).optional(),
   activo: z.boolean().optional(),
   disponible_cliente: z.boolean().optional(),
+  etapa_limite_cliente: EtapaLimiteExtraSchema.optional(),
+  requiere_direccion: z.boolean().optional(),
 });
 
 export const ServicioExtraSchema = z.object({

@@ -24,6 +24,7 @@ export interface CrearPedidoInput {
   omitir_whatsapp?: boolean;
   kilos_base?: number | null;
   extras_aplicados?: PedidoExtraAplicado[];
+  direccion_entrega?: string | null;
 }
 
 export interface ActualizarPedidoInput {
@@ -45,6 +46,7 @@ export interface ActualizarPedidoInput {
   omitir_whatsapp?: boolean;
   kilos_base?: number | null;
   extras_aplicados?: PedidoExtraAplicado[];
+  direccion_entrega?: string | null;
 }
 
 export const SUPABASE_BATCH_SIZE = 1000;
@@ -944,6 +946,7 @@ export class PedidosService {
         monedero_ganado: _omit2,
         kilos_base: _omit3,
         extras_aplicados: _omit4,
+        direccion_entrega: _omit5,
         ...fallbackInsert
       } = dataToInsert;
       const retry = await supabaseAdmin
@@ -1118,6 +1121,7 @@ export class PedidosService {
         fecha_promo_canjeada: _f,
         kilos_base: _k,
         extras_aplicados: _e,
+        direccion_entrega: _d,
         ...fallbackUpdates
       } = dbUpdates;
       const retry = await supabaseAdmin

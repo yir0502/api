@@ -280,13 +280,21 @@ describe('Reglas Express por categoria + Servicios Extra + Rastreo cliente', () 
     assert.deepEqual([byName.get('Tenis piel').express_habilitado, byName.get('Tenis piel').express_extra], [true, 45]);
   });
 
-  it('CRUD de extras + cliente activa/desactiva en rastreo solo cuando estado === recibido y bloquea en lavando', async () => {
+  it('CRUD de extras + cliente activa/desactiva en rastreo respetando etapa_limite_cliente y direccion de entrega', async () => {
     const seeded = await api('POST', '/servicios/extras/seed');
     assert.equal(seeded.status, 200);
-    assert.equal(seeded.body.inserted, 1);
-    const perlasId = seeded.body.extras[0].id;
-    assert.equal(seeded.body.extras[0].nombre, 'Perlas aromatizantes');
-    assert.equal(seeded.body.extras[0].disponible_cliente, true);
+    assert.equal(seeded.body.inserted, 3);
+    const perlas = seeded.body.extras.find((e) => e.nombre === 'Perlas aromatizantes');
+    const domicilio = seeded.body.extras.find((e) => e.nombre === 'Servicio a domicilio (Entrega)');
+    const recoleccion = seeded.body.extras.find((e) => e.nombre === 'Recolección a domicilio');
+    assert.ok(perlas && domicilio && recoleccion);
+    assert.equal(perlas.disponible_cliente, true);
+    assert.equal(perlas.etapa_limite_cliente, 'recibido');
+    assert.equal(domicilio.disponible_cliente, true);
+    assert.equal(domicilio.etapa_limite_cliente, 'listo');
+    assert.equal(domicilio.requiere_direccion, true);
+    assert.equal(recoleccion.disponible_cliente, false);
+    const perlasId = perlas.id;
 
     const extraKg = await api('POST', '/servicios/extras', {
       body: {
@@ -324,14 +332,15 @@ describe('Reglas Express por categoria + Servicios Extra + Rastreo cliente', () 
       descuento_aplicado: 0,
       promo_canjeada: false,
       kilos_base: 4,
+      direccion_entrega: null,
       extras_aplicados: [],
-      clientes: { id: 'c1', nombre: 'Laura Perez', apto_promociones: false, monedero: 0, contador_servicios: 0 },
+      clientes: { id: 'c1', nombre: 'Laura Perez', direccion: null, apto_promociones: false, monedero: 0, contador_servicios: 0 },
     });
 
     const det1 = await requestJson(server, 'GET', `/rastreo/${ORG_A}/LAV-PER1`);
     assert.equal(det1.status, 200);
     assert.equal(det1.body.puede_editar_extras, true);
-    assert.equal(det1.body.extras_disponibles.length, 2); // No expone Desmanchado industrial
+    assert.equal(det1.body.extras_disponibles.length, 3); // Perlas + Servicio a domicilio + Suavizante (no Desmanchado ni Recoleccion)
 
     // Bloquea intento de cliente por activar un extra interno (disponible_cliente = false)
     const blockInternal = await requestJson(server, 'POST', `/rastreo/${ORG_A}/LAV-PER1/extras`, {
@@ -365,14 +374,46 @@ describe('Reglas Express por categoria + Servicios Extra + Rastreo cliente', () 
     assert.equal(remPerlas.body.detalle.pendiente, 70);
     assert.equal(remPerlas.body.detalle.extras_aplicados.length, 1);
 
-    // El pedido pasa a 'lavando' -> el cliente YA NO puede activar ni quitar extras (409)
+    // El pedido pasa a 'lavando' -> Perlas se bloquea (409), pero Servicio a domicilio (etapa_limite = listo) sigue disponible!
     db.pedidos[0].estado = 'lavando';
     const detLavando = await requestJson(server, 'GET', `/rastreo/${ORG_A}/LAV-PER1`);
-    assert.equal(detLavando.body.puede_editar_extras, false);
+    assert.equal(detLavando.body.puede_editar_extras, true);
+    assert.equal(detLavando.body.extras_disponibles.find((e) => e.id === perlasId).puede_editar, false);
+    assert.equal(detLavando.body.extras_disponibles.find((e) => e.id === domicilio.id).puede_editar, true);
 
     const blocked = await requestJson(server, 'POST', `/rastreo/${ORG_A}/LAV-PER1/extras`, {
       body: { extra_id: perlasId, habilitado: true },
     });
     assert.equal(blocked.status, 409);
+
+    // El pedido pasa a 'listo' -> Servicio a domicilio exige direccion (400 si falta), luego acepta y cobra +$25
+    db.pedidos[0].estado = 'listo';
+    const sinDir = await requestJson(server, 'POST', `/rastreo/${ORG_A}/LAV-PER1/extras`, {
+      body: { extra_id: domicilio.id, habilitado: true },
+    });
+    assert.equal(sinDir.status, 400);
+
+    const conDir = await requestJson(server, 'POST', `/rastreo/${ORG_A}/LAV-PER1/extras`, {
+      body: { extra_id: domicilio.id, habilitado: true, direccion_entrega: 'Av. Reforma 123, portón azul' },
+    });
+    assert.equal(conDir.status, 200);
+    assert.equal(conDir.body.detalle.total, 145);
+    assert.equal(conDir.body.detalle.pendiente, 95);
+    assert.equal(conDir.body.detalle.direccion_entrega, 'Av. Reforma 123, portón azul');
+
+    // Actualizar solo direccion no cobra doble
+    const updDir = await requestJson(server, 'POST', `/rastreo/${ORG_A}/LAV-PER1/extras`, {
+      body: { extra_id: domicilio.id, habilitado: true, direccion_entrega: 'Av. Reforma 123 Int. 4' },
+    });
+    assert.equal(updDir.status, 200);
+    assert.equal(updDir.body.detalle.total, 145);
+    assert.equal(updDir.body.detalle.direccion_entrega, 'Av. Reforma 123 Int. 4');
+
+    // Una vez 'entregado', tambien Servicio a domicilio queda bloqueado (409)
+    db.pedidos[0].estado = 'entregado';
+    const blockedEntregado = await requestJson(server, 'POST', `/rastreo/${ORG_A}/LAV-PER1/extras`, {
+      body: { extra_id: domicilio.id, habilitado: false },
+    });
+    assert.equal(blockedEntregado.status, 409);
   });
 });
