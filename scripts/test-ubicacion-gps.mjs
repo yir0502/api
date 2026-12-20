@@ -454,6 +454,123 @@ describe('Ubicación GPS en Clientes, Pedidos y Rastreo', () => {
       db.clientes = [];
       const baseNull = await GeocodingService.obtenerUbicacionBase(ORG_A);
       assert.equal(baseNull, null);
+
+      // Sucursal con GPS tiene prioridad sobre centroide de clientes
+      db.clientes = [{ id: 'cli-c1', org_id: ORG_A, nombre: 'C1', latitud: 19.4, longitud: -99.1 }];
+      db.sucursales = [{ id: 'suc-geo', org_id: ORG_A, nombre: 'Centro', activo: true, latitud: 17.595, longitud: -99.175 }];
+      GeocodingService.limpiarCache();
+      const baseSuc = await GeocodingService.obtenerUbicacionBase(ORG_A);
+      assert.deepEqual(baseSuc, { lat: 17.595, lng: -99.175 });
+
+      // sugerirDirecciones usa Photon (filtra MX) y cachea, cae a Nominatim si Photon devuelve []
+      const llamadasSug = [];
+      globalThis.fetch = async (url) => {
+        const s = String(url);
+        llamadasSug.push(s);
+        if (s.includes('photon.komoot.io/api')) {
+          return {
+            ok: true,
+            json: async () => ({
+              features: [
+                {
+                  geometry: { coordinates: [-99.181, 17.5965] },
+                  properties: { countrycode: 'MX', street: '6 Poniente', housenumber: '603', district: 'Centro', city: 'Chilapa', state: 'Guerrero' },
+                },
+                {
+                  geometry: { coordinates: [-3.7, 40.4] },
+                  properties: { countrycode: 'ES', name: 'Calle Poniente' },
+                },
+              ],
+            }),
+          };
+        }
+        return { ok: true, json: async () => [] };
+      };
+      const sug1 = await GeocodingService.sugerirDirecciones(ORG_A, '6 poniente');
+      assert.equal(sug1.length, 1);
+      assert.equal(sug1[0].fuente, 'photon');
+      assert.ok(sug1[0].direccion_completa.includes('6 Poniente 603'));
+      const sug2 = await GeocodingService.sugerirDirecciones(ORG_A, '6 poniente');
+      assert.equal(sug2.length, 1);
+      assert.equal(llamadasSug.length, 1);
+
+      globalThis.fetch = async (url) => {
+        const s = String(url);
+        if (s.includes('photon')) return { ok: true, json: async () => ({ features: [] }) };
+        return {
+          ok: true,
+          json: async () => [
+            {
+              lat: '17.597',
+              lon: '-99.182',
+              address: { road: 'Av. Insurgentes', house_number: '10', city: 'Chilapa', state: 'Guerrero' },
+            },
+          ],
+        };
+      };
+      const sugNom = await GeocodingService.sugerirDirecciones(ORG_A, 'av insurgentes');
+      assert.equal(sugNom.length, 1);
+      assert.equal(sugNom[0].fuente, 'nominatim');
+
+      // obtenerDireccionPorCoordenadas usa Nominatim reverse y cae a Photon reverse
+      globalThis.fetch = async (url) => {
+        const s = String(url);
+        if (s.includes('nominatim.openstreetmap.org/reverse')) {
+          return {
+            ok: true,
+            json: async () => ({
+              address: { road: '6 Poniente', house_number: '603', suburb: 'Centro', city: 'Chilapa de Álvarez', state: 'Guerrero' },
+            }),
+          };
+        }
+        return { ok: false, json: async () => ({}) };
+      };
+      const rev1 = await GeocodingService.obtenerDireccionPorCoordenadas(17.5965, -99.181);
+      assert.equal(rev1.encontrado, true);
+      assert.equal(rev1.fuente, 'nominatim');
+      assert.ok(rev1.direccion.includes('6 Poniente 603'));
+
+      globalThis.fetch = async (url) => {
+        const s = String(url);
+        if (s.includes('nominatim')) return { ok: false, json: async () => ({}) };
+        return {
+          ok: true,
+          json: async () => ({
+            features: [{ properties: { street: 'Calle Norte', housenumber: '12', city: 'Chilapa', state: 'Guerrero' } }],
+          }),
+        };
+      };
+      const rev2 = await GeocodingService.obtenerDireccionPorCoordenadas(17.6111, -99.2111);
+      assert.equal(rev2.encontrado, true);
+      assert.equal(rev2.fuente, 'photon');
+
+      // calcularDistanciaMoto usa OSRM ruta real y cae a Haversine si OSRM falla
+      globalThis.fetch = async () => ({
+        ok: true,
+        json: async () => ({
+          code: 'Ok',
+          routes: [{ distance: 2450, duration: 480 }],
+        }),
+      });
+      const distRuta = await GeocodingService.calcularDistanciaMoto(
+        { lat: 17.595, lng: -99.175 },
+        { lat: 17.605, lng: -99.185 }
+      );
+      assert.equal(distRuta.tipo, 'ruta');
+      assert.equal(distRuta.distancia_metros, 2450);
+      assert.equal(distRuta.distancia_km, 2.45);
+      assert.equal(distRuta.tiempo_moto_min, 7); // round(480 * 0.88 / 60)
+
+      globalThis.fetch = async () => {
+        throw new Error('OSRM down');
+      };
+      const distEst = await GeocodingService.calcularDistanciaMoto(
+        { lat: 17.58, lng: -99.17 },
+        { lat: 17.6, lng: -99.19 }
+      );
+      assert.equal(distEst.tipo, 'estimada');
+      assert.ok(distEst.distancia_km > 2);
+      assert.ok(distEst.tiempo_moto_min >= 4);
     } finally {
       globalThis.fetch = origFetch;
     }

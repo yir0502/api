@@ -6,6 +6,8 @@ import { ClienteSchema, ClienteUpdateSchema } from '../lib/schemas';
 import { asyncHandler } from '../lib/error';
 import { ClientesService } from '../services/clientes.service';
 import { GeocodingService } from '../services/geocoding.service';
+import { supabaseAdmin } from '../lib/supabase';
+import { esErrorTablaOColumnaFaltante } from '../services/servicios-extras.service';
 
 const r = Router();
 
@@ -33,6 +35,92 @@ r.get('/ubicacion-base', asyncHandler(async (req: AuthedRequest, res: any) => {
     return res.json({ encontrado: false });
   }
   res.json({ encontrado: true, lat: coords.lat, lng: coords.lng });
+}));
+
+// --- 2.3.1. SUGERENCIAS DE DIRECCIONES (Autocompletado gratuito Photon / Nominatim) ---
+r.get('/sugerir-direcciones', asyncHandler(async (req: AuthedRequest, res: any) => {
+  const org_id = req.org_id!;
+  const q = String(req.query.q ?? '').trim();
+  if (q.length < 3) {
+    return res.json({ sugerencias: [] });
+  }
+  const latRaw = req.query.lat;
+  const lngRaw = req.query.lng;
+  const latNum = latRaw !== undefined && latRaw !== '' ? Number(latRaw) : NaN;
+  const lngNum = lngRaw !== undefined && lngRaw !== '' ? Number(lngRaw) : NaN;
+  const bias =
+    Number.isFinite(latNum) && Number.isFinite(lngNum) && latNum >= -90 && latNum <= 90 && lngNum >= -180 && lngNum <= 180
+      ? { lat: latNum, lng: lngNum }
+      : undefined;
+
+  const sugerencias = await GeocodingService.sugerirDirecciones(org_id, q, bias);
+  res.json({ sugerencias });
+}));
+
+// --- 2.3.2. DIRECCIÓN POR GPS (Reverse geocoding gratuito Nominatim / Photon) ---
+r.get('/direccion-por-gps', asyncHandler(async (req: AuthedRequest, res: any) => {
+  const lat = Number(req.query.lat);
+  const lng = Number(req.query.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return res.status(400).json({ error: 'Las coordenadas GPS son inválidas.' });
+  }
+  const result = await GeocodingService.obtenerDireccionPorCoordenadas(lat, lng);
+  res.json(result);
+}));
+
+// --- 2.3.3. DISTANCIA Y TIEMPO ESTIMADO EN MOTO (OSRM + fallback Haversine) ---
+r.get('/distancia-moto', asyncHandler(async (req: AuthedRequest, res: any) => {
+  const org_id = req.org_id!;
+  const destinoLat = Number(req.query.destino_lat);
+  const destinoLng = Number(req.query.destino_lng);
+  if (
+    !Number.isFinite(destinoLat) ||
+    !Number.isFinite(destinoLng) ||
+    destinoLat < -90 ||
+    destinoLat > 90 ||
+    destinoLng < -180 ||
+    destinoLng > 180
+  ) {
+    return res.status(400).json({ error: 'Las coordenadas de destino son inválidas.' });
+  }
+
+  let origenLat = req.query.origen_lat !== undefined && req.query.origen_lat !== '' ? Number(req.query.origen_lat) : NaN;
+  let origenLng = req.query.origen_lng !== undefined && req.query.origen_lng !== '' ? Number(req.query.origen_lng) : NaN;
+  let origenNombre: string | null = null;
+
+  const sucursalId = typeof req.query.sucursal_id === 'string' ? req.query.sucursal_id.trim() : '';
+  if ((!Number.isFinite(origenLat) || !Number.isFinite(origenLng)) && sucursalId) {
+    const { data, error } = await supabaseAdmin
+      .from('sucursales')
+      .select('nombre, latitud, longitud')
+      .eq('id', sucursalId)
+      .eq('org_id', org_id)
+      .maybeSingle();
+
+    if (error && !esErrorTablaOColumnaFaltante(error)) throw error;
+    if (data && data.latitud != null && data.longitud != null) {
+      origenLat = Number(data.latitud);
+      origenLng = Number(data.longitud);
+      origenNombre = data.nombre || null;
+    }
+  }
+
+  if (
+    !Number.isFinite(origenLat) ||
+    !Number.isFinite(origenLng) ||
+    origenLat < -90 ||
+    origenLat > 90 ||
+    origenLng < -180 ||
+    origenLng > 180
+  ) {
+    return res.status(400).json({ error: 'Faltan coordenadas de origen válidas.' });
+  }
+
+  const result = await GeocodingService.calcularDistanciaMoto(
+    { lat: origenLat, lng: origenLng },
+    { lat: destinoLat, lng: destinoLng }
+  );
+  res.json({ ...result, ...(origenNombre ? { origen_nombre: origenNombre } : {}) });
 }));
 
 // --- 2.4. GEOCODIFICACIÓN GRATUITA (Nominatim / Photon) ---
