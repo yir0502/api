@@ -445,6 +445,15 @@ describe('Ubicación GPS en Clientes, Pedidos y Rastreo', () => {
       };
       const rFail = await GeocodingService.geocodificarDireccion(ORG_A, 'calle inexistente 999');
       assert.deepEqual(rFail, { encontrado: false });
+
+      // Ubicación base usa centroide de clientes con GPS y retorna null si no hay
+      const baseOk = await GeocodingService.obtenerUbicacionBase(ORG_A);
+      assert.deepEqual(baseOk, { lat: 17.55, lng: -99.5 });
+
+      GeocodingService.limpiarCache();
+      db.clientes = [];
+      const baseNull = await GeocodingService.obtenerUbicacionBase(ORG_A);
+      assert.equal(baseNull, null);
     } finally {
       globalThis.fetch = origFetch;
     }

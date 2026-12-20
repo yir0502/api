@@ -25,6 +25,16 @@ r.get('/stats', asyncHandler(async (req: AuthedRequest, res: any) => {
   res.json(stats);
 }));
 
+// --- 2.3. UBICACIÓN BASE DE LA ORGANIZACIÓN (centroide de clientes con GPS) ---
+r.get('/ubicacion-base', asyncHandler(async (req: AuthedRequest, res: any) => {
+  const org_id = req.org_id!;
+  const coords = await GeocodingService.obtenerUbicacionBase(org_id);
+  if (!coords) {
+    return res.json({ encontrado: false });
+  }
+  res.json({ encontrado: true, lat: coords.lat, lng: coords.lng });
+}));
+
 // --- 2.4. GEOCODIFICACIÓN GRATUITA (Nominatim / Photon) ---
 r.get('/geocodificar', asyncHandler(async (req: AuthedRequest, res: any) => {
   const org_id = req.org_id!;

@@ -18,12 +18,14 @@ interface CacheEntry {
 }
 
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const BASE_CACHE_TTL_MS = 10 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 500;
 const FETCH_TIMEOUT_MS = 5000;
 const USER_AGENT = 'NanoCleanApp/1.0 (+https://nano-clean-app.vercel.app)';
 const VIEWBOX_DELTA = 0.35;
 
 const geocodingCache = new Map<string, CacheEntry>();
+const ubicacionBaseCache = new Map<string, { expiresAt: number; coords: { lat: number; lng: number } | null }>();
 
 function redondearCoord(val: number): number {
   const n = Math.round(val * 1e6) / 1e6;
@@ -135,6 +137,22 @@ async function obtenerCentroideOrg(orgId: string): Promise<{ lat: number; lng: n
 export class GeocodingService {
   static limpiarCache(): void {
     geocodingCache.clear();
+    ubicacionBaseCache.clear();
+  }
+
+  static async obtenerUbicacionBase(orgId: string): Promise<{ lat: number; lng: number } | null> {
+    const cached = ubicacionBaseCache.get(orgId);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.coords;
+    }
+    const coords = await obtenerCentroideOrg(orgId);
+    if (coords) {
+      ubicacionBaseCache.set(orgId, {
+        expiresAt: Date.now() + BASE_CACHE_TTL_MS,
+        coords,
+      });
+    }
+    return coords;
   }
 
   static async geocodificarDireccion(orgId: string, direccionRaw: string): Promise<GeocodingResult> {
