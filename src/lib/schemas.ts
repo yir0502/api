@@ -18,6 +18,8 @@ export const MovimientoUpdateSchema = z.object({
 });
 
 export const MetodoPagoSchema = z.enum(['efectivo', 'transferencia', 'tarjeta', 'mercado_pago', 'otro']);
+export const LatitudSchema = z.number().min(-90).max(90).optional().nullable();
+export const LongitudSchema = z.number().min(-180).max(180).optional().nullable();
 
 const PedidoExtraAplicadoSchema = z.object({
   id: z.string().min(1).max(80),
@@ -47,6 +49,8 @@ export const PedidoSchema = z.object({
     kilos_base: z.number().min(0).optional().nullable(),
     extras_aplicados: z.array(PedidoExtraAplicadoSchema).optional(),
     direccion_entrega: z.string().trim().max(240).optional().nullable(),
+    entrega_lat: LatitudSchema,
+    entrega_lng: LongitudSchema,
   })
 });
 
@@ -66,6 +70,9 @@ export const PedidoUpdateSchema = z.object({
     kilos_base: z.number().min(0).optional().nullable(),
     extras_aplicados: z.array(PedidoExtraAplicadoSchema).optional(),
     direccion_entrega: z.string().trim().max(240).optional().nullable(),
+    entrega_lat: LatitudSchema,
+    entrega_lng: LongitudSchema,
+    guardar_ubicacion_cliente: z.boolean().optional(),
   })
 });
 
@@ -75,6 +82,9 @@ export const ClienteSchema = z.object({
     telefono: z.string().min(10),
     email: z.string().email().optional().nullable().or(z.literal('')),
     direccion: z.string().optional().nullable(),
+    latitud: LatitudSchema,
+    longitud: LongitudSchema,
+    ubicacion_actualizada_at: z.string().optional().nullable(),
     permite_whatsapp: z.boolean().optional(),
     frecuencia_recordatorio: z.number().int().min(0).optional(),
     fecha_ultima_promo: z.string().optional().nullable(),

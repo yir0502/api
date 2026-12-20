@@ -25,6 +25,8 @@ export interface CrearPedidoInput {
   kilos_base?: number | null;
   extras_aplicados?: PedidoExtraAplicado[];
   direccion_entrega?: string | null;
+  entrega_lat?: number | null;
+  entrega_lng?: number | null;
 }
 
 export interface ActualizarPedidoInput {
@@ -47,6 +49,9 @@ export interface ActualizarPedidoInput {
   kilos_base?: number | null;
   extras_aplicados?: PedidoExtraAplicado[];
   direccion_entrega?: string | null;
+  entrega_lat?: number | null;
+  entrega_lng?: number | null;
+  guardar_ubicacion_cliente?: boolean;
 }
 
 export const SUPABASE_BATCH_SIZE = 1000;
@@ -60,6 +65,7 @@ const MIN_LIMIT_PAGINADO = 1;
 const MAX_LIMIT_PAGINADO = 100;
 const DEFAULT_OFFSET_PAGINADO = 0;
 const SELECT_PEDIDOS_LISTADO = '*, clientes(nombre, telefono), sucursales(nombre)';
+const SELECT_PEDIDOS_LISTADO_GEO = '*, clientes(nombre, telefono, direccion, latitud, longitud), sucursales(nombre)';
 
 export type EstadoPedidoFiltro =
   | 'recibido'
@@ -113,6 +119,9 @@ export interface ClienteRelacion {
   nombre: string;
   telefono: string;
   permite_whatsapp?: boolean;
+  direccion?: string | null;
+  latitud?: number | null;
+  longitud?: number | null;
 }
 
 export interface SucursalRelacion {
@@ -144,6 +153,11 @@ export interface PedidoDbRow {
 export interface PedidoRecord extends PedidoDbRow {
   cliente_nombre: string;
   cliente_telefono: string;
+  cliente_direccion?: string | null;
+  cliente_lat?: number | null;
+  cliente_lng?: number | null;
+  entrega_lat?: number | null;
+  entrega_lng?: number | null;
   sucursal_nombre: string;
   whatsapp_automatico: boolean;
 }
@@ -218,13 +232,53 @@ function normalizarRelacionSucursal(
   return Array.isArray(rel) ? (rel[0] ?? null) : rel;
 }
 
+function normalizarCoord(valor: unknown): number | null {
+  if (valor === null || valor === undefined || valor === '') return null;
+  const num = Number(valor);
+  if (!Number.isFinite(num)) return null;
+  const r = Math.round(num * 1e6) / 1e6;
+  return r === 0 ? 0 : r;
+}
+
+function normalizarParCoordenadas(
+  latRaw: unknown,
+  lngRaw: unknown
+): { entrega_lat?: number | null; entrega_lng?: number | null } {
+  if (latRaw === undefined && lngRaw === undefined) return {};
+  if (latRaw === null || lngRaw === null) {
+    return { entrega_lat: null, entrega_lng: null };
+  }
+  const lat = Number(latRaw);
+  const lng = Number(lngRaw);
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < -90 ||
+    lat > 90 ||
+    lng < -180 ||
+    lng > 180
+  ) {
+    return {};
+  }
+  return {
+    entrega_lat: normalizarCoord(lat),
+    entrega_lng: normalizarCoord(lng),
+  };
+}
+
 function mapearPedidoListado(row: PedidoDbRow, waAuto: boolean): PedidoRecord {
   const cli = normalizarRelacionCliente(row.clientes);
   const suc = normalizarRelacionSucursal(row.sucursales);
+  const rowAny = row as PedidoDbRow & { entrega_lat?: unknown; entrega_lng?: unknown };
   return {
     ...row,
     cliente_nombre: cli?.nombre || 'Cliente Manual',
     cliente_telefono: cli?.telefono || '',
+    cliente_direccion: cli?.direccion ?? null,
+    cliente_lat: normalizarCoord(cli?.latitud),
+    cliente_lng: normalizarCoord(cli?.longitud),
+    ...(rowAny.entrega_lat !== undefined ? { entrega_lat: normalizarCoord(rowAny.entrega_lat) } : {}),
+    ...(rowAny.entrega_lng !== undefined ? { entrega_lng: normalizarCoord(rowAny.entrega_lng) } : {}),
     sucursal_nombre: suc?.nombre || 'Sin sucursal',
     whatsapp_automatico: waAuto,
   };
@@ -684,57 +738,66 @@ export class PedidosService {
     offset?: number,
     deuda?: string
   ) {
-    let query = supabaseAdmin
-      .from('pedidos')
-      .select('*, clientes(nombre, telefono), sucursales(nombre)', { count: 'exact' })
-      .eq('org_id', org_id)
-      .order('created_at', { ascending: false });
-
-    if (activo === 'true') {
-      query = query.in('estado', ['recibido', 'lavando', 'secando', 'doblando', 'listo', 'en_proceso']);
-    } else if (activo === 'false') {
-      query = query.in('estado', ['entregado', 'cancelado']);
-    }
-
-    if (deuda === 'true') {
-      query = query.eq('estado', 'entregado').gt('saldo_pendiente', 0);
-    }
-
-    if (q && String(q).trim()) {
-      const termino = this.extraerTerminoBusqueda(String(q));
-      const escaped = escapeLike(termino);
-
-      const { data: clientesCoincidentes } = await supabaseAdmin
-        .from('clientes')
-        .select('id')
+    const ejecutarListado = async (selectCols: string) => {
+      let query = supabaseAdmin
+        .from('pedidos')
+        .select(selectCols, { count: 'exact' })
         .eq('org_id', org_id)
-        .or(`nombre.ilike.%${escaped}%,telefono.ilike.%${escaped}%`)
-        .limit(50);
+        .order('created_at', { ascending: false });
 
-      const filtrosOr = [`folio.ilike.%${escaped}%`, `descripcion.ilike.%${escaped}%`];
-      if (clientesCoincidentes && clientesCoincidentes.length > 0) {
-        const ids = clientesCoincidentes.map((c) => c.id).join(',');
-        filtrosOr.push(`cliente_id.in.(${ids})`);
+      if (activo === 'true') {
+        query = query.in('estado', ['recibido', 'lavando', 'secando', 'doblando', 'listo', 'en_proceso']);
+      } else if (activo === 'false') {
+        query = query.in('estado', ['entregado', 'cancelado']);
       }
 
-      query = query.or(filtrosOr.join(','));
+      if (deuda === 'true') {
+        query = query.eq('estado', 'entregado').gt('saldo_pendiente', 0);
+      }
+
+      if (q && String(q).trim()) {
+        const termino = this.extraerTerminoBusqueda(String(q));
+        const escaped = escapeLike(termino);
+
+        const { data: clientesCoincidentes } = await supabaseAdmin
+          .from('clientes')
+          .select('id')
+          .eq('org_id', org_id)
+          .or(`nombre.ilike.%${escaped}%,telefono.ilike.%${escaped}%`)
+          .limit(50);
+
+        const filtrosOr = [`folio.ilike.%${escaped}%`, `descripcion.ilike.%${escaped}%`];
+        if (clientesCoincidentes && clientesCoincidentes.length > 0) {
+          const ids = clientesCoincidentes.map((c) => c.id).join(',');
+          filtrosOr.push(`cliente_id.in.(${ids})`);
+        }
+
+        query = query.or(filtrosOr.join(','));
+      }
+
+      const lim =
+        limit !== undefined && Number.isFinite(limit) ? Math.min(Math.max(0, Math.floor(limit)), 100) : undefined;
+      const off = offset !== undefined && Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : undefined;
+
+      if (lim !== undefined && lim > 0 && off !== undefined) {
+        query = query.range(off, off + lim - 1);
+      } else if (lim !== undefined && lim > 0) {
+        query = query.limit(lim);
+      }
+
+      return query;
+    };
+
+    let { data, error } = await ejecutarListado(SELECT_PEDIDOS_LISTADO_GEO);
+    if (error && esErrorTablaOColumnaFaltante(error)) {
+      const retry = await ejecutarListado(SELECT_PEDIDOS_LISTADO);
+      data = retry.data;
+      error = retry.error;
     }
-
-    const lim =
-      limit !== undefined && Number.isFinite(limit) ? Math.min(Math.max(0, Math.floor(limit)), 100) : undefined;
-    const off = offset !== undefined && Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : undefined;
-
-    if (lim !== undefined && lim > 0 && off !== undefined) {
-      query = query.range(off, off + lim - 1);
-    } else if (lim !== undefined && lim > 0) {
-      query = query.limit(lim);
-    }
-
-    const { data, error } = await query;
     if (error) throw error;
 
     const waAuto = WhatsappService.isConfigured();
-    return ((data || []) as PedidoDbRow[]).map((p) => mapearPedidoListado(p, waAuto));
+    return ((data || []) as unknown as PedidoDbRow[]).map((p) => mapearPedidoListado(p, waAuto));
   }
 
   private static async obtenerPedidosEnLotes(
@@ -746,26 +809,37 @@ export class PedidosService {
 
     const acumulado: PedidoDbRow[] = [];
     let inicio = 0;
+    let selectCols = SELECT_PEDIDOS_LISTADO_GEO;
 
     // PostgREST limita cada consulta individual a 1000 filas; iteramos por lotes ordenados por id.
     while (true) {
-      let consulta = supabaseAdmin
-        .from('pedidos')
-        .select(SELECT_PEDIDOS_LISTADO)
-        .eq('org_id', orgId)
-        .in('estado', [...estados]);
+      const ejecutarLote = async (cols: string) => {
+        let consulta = supabaseAdmin
+          .from('pedidos')
+          .select(cols)
+          .eq('org_id', orgId)
+          .in('estado', [...estados]);
 
-      if (sucursalId !== undefined) {
-        consulta = consulta.eq('sucursal_id', sucursalId);
+        if (sucursalId !== undefined) {
+          consulta = consulta.eq('sucursal_id', sucursalId);
+        }
+
+        return consulta
+          .order('id', { ascending: true })
+          .range(inicio, inicio + SUPABASE_BATCH_SIZE - 1);
+      };
+
+      let { data, error } = await ejecutarLote(selectCols);
+      if (error && selectCols === SELECT_PEDIDOS_LISTADO_GEO && esErrorTablaOColumnaFaltante(error)) {
+        selectCols = SELECT_PEDIDOS_LISTADO;
+        const retry = await ejecutarLote(selectCols);
+        data = retry.data;
+        error = retry.error;
       }
-
-      const { data, error } = await consulta
-        .order('id', { ascending: true })
-        .range(inicio, inicio + SUPABASE_BATCH_SIZE - 1);
 
       if (error) throw error;
 
-      const lote = (data ?? []) as PedidoDbRow[];
+      const lote = (data ?? []) as unknown as PedidoDbRow[];
       acumulado.push(...lote);
 
       if (lote.length < SUPABASE_BATCH_SIZE) {
@@ -876,20 +950,37 @@ export class PedidosService {
   }
 
   static async obtenerPedido(id: string, org_id: string) {
-    const { data, error } = await supabaseAdmin
+    let { data, error } = await supabaseAdmin
       .from('pedidos')
-      .select('*, clientes(nombre, telefono), sucursales(nombre)')
+      .select(SELECT_PEDIDOS_LISTADO_GEO)
       .eq('id', id)
       .eq('org_id', org_id)
       .single();
+    if (error && esErrorTablaOColumnaFaltante(error)) {
+      const retry = await supabaseAdmin
+        .from('pedidos')
+        .select(SELECT_PEDIDOS_LISTADO)
+        .eq('id', id)
+        .eq('org_id', org_id)
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
     if (error) throw error;
 
-    const cli = normalizarRelacionCliente(data.clientes as ClienteRelacion | ClienteRelacion[] | null);
-    const suc = Array.isArray(data.sucursales) ? data.sucursales[0] : data.sucursales;
+    const row = data as unknown as PedidoDbRow;
+    const cli = normalizarRelacionCliente(row.clientes);
+    const suc = Array.isArray(row.sucursales) ? row.sucursales[0] : row.sucursales;
+    const rowAny = row as PedidoDbRow & { entrega_lat?: unknown; entrega_lng?: unknown };
     return {
-      ...data,
+      ...row,
       cliente_nombre: cli?.nombre || 'Cliente Manual',
       cliente_telefono: cli?.telefono || '',
+      cliente_direccion: cli?.direccion ?? null,
+      cliente_lat: normalizarCoord(cli?.latitud),
+      cliente_lng: normalizarCoord(cli?.longitud),
+      ...(rowAny.entrega_lat !== undefined ? { entrega_lat: normalizarCoord(rowAny.entrega_lat) } : {}),
+      ...(rowAny.entrega_lng !== undefined ? { entrega_lng: normalizarCoord(rowAny.entrega_lng) } : {}),
       sucursal_nombre: (suc as { nombre?: string } | null)?.nombre || 'Sin sucursal',
       whatsapp_automatico: WhatsappService.isConfigured(),
     };
@@ -923,8 +1014,11 @@ export class PedidosService {
     }
 
     const hasDiscount = Boolean(pedidoFields.descuento_aplicado && Number(pedidoFields.descuento_aplicado) > 0);
+    const coords = normalizarParCoordenadas(pedidoFields.entrega_lat, pedidoFields.entrega_lng);
+    const { entrega_lat: _el, entrega_lng: _eg, ...restPedidoFields } = pedidoFields;
     const dataToInsert: Record<string, any> = {
-      ...pedidoFields,
+      ...restPedidoFields,
+      ...coords,
       org_id,
       folio,
       estado: 'recibido',
@@ -947,6 +1041,8 @@ export class PedidosService {
         kilos_base: _omit3,
         extras_aplicados: _omit4,
         direccion_entrega: _omit5,
+        entrega_lat: _omit6,
+        entrega_lng: _omit7,
         ...fallbackInsert
       } = dataToInsert;
       const retry = await supabaseAdmin
@@ -1027,16 +1123,42 @@ export class PedidosService {
   }
 
   static async actualizarPedido(id: string, org_id: string, updates: ActualizarPedidoInput, usuario_id?: string) {
-    const { monto_cobrado, metodo_pago, categoria_ingreso_id, omitir_whatsapp, ...dbUpdates } = updates;
+    const {
+      monto_cobrado,
+      metodo_pago,
+      categoria_ingreso_id,
+      omitir_whatsapp,
+      guardar_ubicacion_cliente,
+      entrega_lat: rawEntregaLat,
+      entrega_lng: rawEntregaLng,
+      ...restDbUpdates
+    } = updates;
+    const coords = normalizarParCoordenadas(rawEntregaLat, rawEntregaLng);
+    const dbUpdates: ActualizarPedidoInput = { ...restDbUpdates, ...coords };
 
-    const { data: currentPedido } = await supabaseAdmin
+    let currentPedido: any = null;
+    const { data: currentPedidoGeo, error: currentErr } = await supabaseAdmin
       .from('pedidos')
       .select(
-        'folio, descripcion, sucursal_id, cliente_id, puntos_generados, estado, promo_canjeada, descuento_aplicado, monto_total, saldo_pendiente, clientes(nombre, telefono, permite_whatsapp)'
+        'folio, descripcion, sucursal_id, cliente_id, puntos_generados, estado, promo_canjeada, descuento_aplicado, monto_total, saldo_pendiente, clientes(nombre, telefono, permite_whatsapp, direccion)'
       )
       .eq('id', id)
       .eq('org_id', org_id)
       .single();
+
+    if (currentErr && esErrorTablaOColumnaFaltante(currentErr)) {
+      const retryCur = await supabaseAdmin
+        .from('pedidos')
+        .select(
+          'folio, descripcion, sucursal_id, cliente_id, puntos_generados, estado, promo_canjeada, descuento_aplicado, monto_total, saldo_pendiente, clientes(nombre, telefono, permite_whatsapp)'
+        )
+        .eq('id', id)
+        .eq('org_id', org_id)
+        .single();
+      currentPedido = retryCur.data;
+    } else {
+      currentPedido = currentPedidoGeo;
+    }
 
     if (!currentPedido) throw new Error('Pedido no encontrado o sin acceso');
 
@@ -1122,6 +1244,8 @@ export class PedidosService {
         kilos_base: _k,
         extras_aplicados: _e,
         direccion_entrega: _d,
+        entrega_lat: _gl,
+        entrega_lng: _gg,
         ...fallbackUpdates
       } = dbUpdates;
       const retry = await supabaseAdmin
@@ -1140,6 +1264,34 @@ export class PedidosService {
     const clienteRel = normalizarRelacionCliente(
       currentPedido.clientes as ClienteRelacion | ClienteRelacion[] | null
     );
+
+    if (
+      guardar_ubicacion_cliente === true &&
+      currentPedido.cliente_id &&
+      typeof coords.entrega_lat === 'number' &&
+      typeof coords.entrega_lng === 'number'
+    ) {
+      const clienteGeoPatch: Record<string, unknown> = {
+        latitud: coords.entrega_lat,
+        longitud: coords.entrega_lng,
+        ubicacion_actualizada_at: new Date().toISOString(),
+      };
+      const dirEntregaStr =
+        typeof dbUpdates.direccion_entrega === 'string' ? dbUpdates.direccion_entrega.trim() : '';
+      const clienteSinDireccion = !(clienteRel?.direccion && clienteRel.direccion.trim());
+      if (dirEntregaStr && clienteSinDireccion) {
+        clienteGeoPatch.direccion = dirEntregaStr;
+      }
+
+      const { error: cliGeoErr } = await supabaseAdmin
+        .from('clientes')
+        .update(clienteGeoPatch)
+        .eq('id', currentPedido.cliente_id)
+        .eq('org_id', org_id);
+      if (cliGeoErr && !esErrorTablaOColumnaFaltante(cliGeoErr)) {
+        console.warn('[pedidos] No se pudo actualizar la ubicación GPS del cliente:', cliGeoErr.message);
+      }
+    }
     const clienteNombre = clienteRel?.nombre || 'Cliente';
     const clienteTelefono = clienteRel?.telefono || '';
 

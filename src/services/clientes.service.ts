@@ -1,8 +1,57 @@
 import { supabaseAdmin } from '../lib/supabase';
 import { escapeLike } from '../lib/validate';
 import { LealtadService, esErrorColumnaOpcionalLealtad } from './lealtad.service';
+import { esErrorTablaOColumnaFaltante } from './servicios-extras.service';
 
 const ESTADOS_ACTIVOS_PEDIDO = new Set(['recibido', 'lavando', 'secando', 'doblando', 'listo']);
+
+function redondearCoord(valor: number): number {
+  const n = Math.round(valor * 1e6) / 1e6;
+  return n === 0 ? 0 : n;
+}
+
+function normalizarUbicacionCliente(input: Record<string, any>): {
+  latitud?: number | null;
+  longitud?: number | null;
+  ubicacion_actualizada_at?: string | null;
+} {
+  const hasLat = 'latitud' in input && input.latitud !== undefined;
+  const hasLng = 'longitud' in input && input.longitud !== undefined;
+  if (!hasLat && !hasLng) return {};
+
+  if (input.latitud === null || input.longitud === null) {
+    return {
+      latitud: null,
+      longitud: null,
+      ubicacion_actualizada_at: null,
+    };
+  }
+
+  const lat = Number(input.latitud);
+  const lng = Number(input.longitud);
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < -90 ||
+    lat > 90 ||
+    lng < -180 ||
+    lng > 180
+  ) {
+    const err: any = new Error('Las coordenadas de ubicación son inválidas.');
+    err.status = 400;
+    throw err;
+  }
+
+  const fechaRaw = typeof input.ubicacion_actualizada_at === 'string' && input.ubicacion_actualizada_at.trim()
+    ? input.ubicacion_actualizada_at.trim()
+    : new Date().toISOString();
+
+  return {
+    latitud: redondearCoord(lat),
+    longitud: redondearCoord(lng),
+    ubicacion_actualizada_at: fechaRaw,
+  };
+}
 
 function redondearDosDecimales(valor: number): number {
   const n = Math.round(valor * 100) / 100;
@@ -367,7 +416,8 @@ export class ClientesService {
       throw err;
     }
 
-    const payload = {
+    const ubicacion = normalizarUbicacionCliente(body || {});
+    const payload: Record<string, any> = {
       org_id,
       nombre,
       telefono: telNormalizado,
@@ -377,20 +427,34 @@ export class ClientesService {
       frecuencia_recordatorio: frecuencia_recordatorio ?? 15,
       apto_promociones: apto_promociones ?? false,
       ultima_visita: new Date().toISOString(),
+      ...ubicacion,
     };
 
-    const { data, error } = await supabaseAdmin
+    let { data, error } = await supabaseAdmin
       .from('clientes')
       .insert(payload)
       .select()
       .single();
+
+    if (error && esErrorTablaOColumnaFaltante(error)) {
+      const { latitud: _lat, longitud: _lng, ubicacion_actualizada_at: _ua, ...fallbackPayload } = payload;
+      const retry = await supabaseAdmin
+        .from('clientes')
+        .insert(fallbackPayload)
+        .select()
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) throw error;
     return data;
   }
 
   static async actualizarCliente(id: string, org_id: string, body: any) {
-    const { id: _, org_id: __, created_at, ...updates } = body;
+    const { id: _, org_id: __, created_at, ...rawUpdates } = body;
+    const ubicacion = normalizarUbicacionCliente(rawUpdates || {});
+    const updates: Record<string, any> = { ...rawUpdates, ...ubicacion };
 
     if (updates.telefono) {
       let telNormalizado: string;
@@ -419,13 +483,26 @@ export class ClientesService {
       updates.telefono = telNormalizado;
     }
 
-    const { data, error } = await supabaseAdmin
+    let { data, error } = await supabaseAdmin
       .from('clientes')
       .update(updates)
       .eq('id', id)
       .eq('org_id', org_id)
       .select()
       .single();
+
+    if (error && esErrorTablaOColumnaFaltante(error)) {
+      const { latitud: _lat, longitud: _lng, ubicacion_actualizada_at: _ua, ...fallbackUpdates } = updates;
+      const retry = await supabaseAdmin
+        .from('clientes')
+        .update(fallbackUpdates)
+        .eq('id', id)
+        .eq('org_id', org_id)
+        .select()
+        .single();
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) throw error;
     return data;

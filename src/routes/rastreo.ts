@@ -24,6 +24,12 @@ const SELECT_PEDIDO_RASTREO_BASE = `
   fecha_entrega_estimada, descuento_aplicado, promo_canjeada,
   clientes(id, nombre, apto_promociones, monedero, contador_servicios)
 `;
+const SELECT_PEDIDO_RASTREO_GEO = `
+  id, org_id, folio, estado, descripcion, monto_total, saldo_pendiente,
+  fecha_entrega_estimada, descuento_aplicado, promo_canjeada,
+  kilos_base, extras_aplicados, direccion_entrega, entrega_lat, entrega_lng,
+  clientes(id, nombre, direccion, latitud, longitud, apto_promociones, monedero, contador_servicios)
+`;
 const SELECT_PEDIDO_RASTREO_EXT = `
   id, org_id, folio, estado, descripcion, monto_total, saldo_pendiente,
   fecha_entrega_estimada, descuento_aplicado, promo_canjeada,
@@ -41,6 +47,8 @@ interface ClienteRastreoRow {
   id: string;
   nombre: string | null;
   direccion?: string | null;
+  latitud?: number | string | null;
+  longitud?: number | string | null;
   apto_promociones: boolean | null;
   monedero: number | string | null;
   contador_servicios: number | string | null;
@@ -60,6 +68,8 @@ interface PedidoRastreoRow {
   kilos_base?: number | string | null;
   extras_aplicados?: unknown;
   direccion_entrega?: string | null;
+  entrega_lat?: number | string | null;
+  entrega_lng?: number | string | null;
   clientes: ClienteRastreoRow | ClienteRastreoRow[] | null;
 }
 
@@ -107,10 +117,47 @@ async function resolverOrgPorFolioUnico(folioRaw: string): Promise<string> {
   return orgIdsUnicos[0];
 }
 
+function normalizarCoord(valor: unknown): number | null {
+  if (valor === null || valor === undefined || valor === '') return null;
+  const num = Number(valor);
+  if (!Number.isFinite(num)) return null;
+  const r = Math.round(num * 1e6) / 1e6;
+  return r === 0 ? 0 : r;
+}
+
+function parsearCoordsBody(latRaw: unknown, lngRaw: unknown): {
+  provistas: boolean;
+  lat: number | null;
+  lng: number | null;
+} {
+  const hasLat = latRaw !== undefined;
+  const hasLng = lngRaw !== undefined;
+  if (!hasLat && !hasLng) return { provistas: false, lat: null, lng: null };
+  if (latRaw === null && lngRaw === null) return { provistas: true, lat: null, lng: null };
+  if (latRaw === null || lngRaw === null || !hasLat || !hasLng) {
+    throw new HttpStatusError(400, 'Debes enviar tanto latitud como longitud válidas.');
+  }
+  const lat = Number(latRaw);
+  const lng = Number(lngRaw);
+  if (
+    typeof latRaw === 'boolean' ||
+    typeof lngRaw === 'boolean' ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < -90 ||
+    lat > 90 ||
+    lng < -180 ||
+    lng > 180
+  ) {
+    throw new HttpStatusError(400, 'Las coordenadas GPS están fuera de rango.');
+  }
+  return { provistas: true, lat: normalizarCoord(lat), lng: normalizarCoord(lng) };
+}
+
 async function buscarPedidoRastreo(orgId: string, folioNorm: string): Promise<PedidoRastreoRow | null> {
   const first = await supabaseAdmin
     .from('pedidos')
-    .select(SELECT_PEDIDO_RASTREO_EXT)
+    .select(SELECT_PEDIDO_RASTREO_GEO)
     .eq('org_id', orgId.toLowerCase())
     .ilike('folio', escapeLike(folioNorm))
     .maybeSingle();
@@ -119,24 +166,35 @@ async function buscarPedidoRastreo(orgId: string, folioNorm: string): Promise<Pe
   let error = first.error;
 
   if (error && esErrorTablaOColumnaFaltante(error)) {
-    const v1 = await supabaseAdmin
+    const ext = await supabaseAdmin
       .from('pedidos')
-      .select(SELECT_PEDIDO_RASTREO_V1)
+      .select(SELECT_PEDIDO_RASTREO_EXT)
       .eq('org_id', orgId.toLowerCase())
       .ilike('folio', escapeLike(folioNorm))
       .maybeSingle();
-    data = v1.data;
-    error = v1.error;
+    data = ext.data;
+    error = ext.error;
 
     if (error && esErrorTablaOColumnaFaltante(error)) {
-      const base = await supabaseAdmin
+      const v1 = await supabaseAdmin
         .from('pedidos')
-        .select(SELECT_PEDIDO_RASTREO_BASE)
+        .select(SELECT_PEDIDO_RASTREO_V1)
         .eq('org_id', orgId.toLowerCase())
         .ilike('folio', escapeLike(folioNorm))
         .maybeSingle();
-      data = base.data;
-      error = base.error;
+      data = v1.data;
+      error = v1.error;
+
+      if (error && esErrorTablaOColumnaFaltante(error)) {
+        const base = await supabaseAdmin
+          .from('pedidos')
+          .select(SELECT_PEDIDO_RASTREO_BASE)
+          .eq('org_id', orgId.toLowerCase())
+          .ilike('folio', escapeLike(folioNorm))
+          .maybeSingle();
+        data = base.data;
+        error = base.error;
+      }
     }
   }
 
@@ -234,6 +292,10 @@ async function obtenerDetalleRastreo(orgId: string, folioRaw: string) {
     kilos_base: kilosBase,
     direccion_entrega: direccionPedido,
     direccion_cliente: clienteData.direccion,
+    entrega_lat: normalizarCoord(pedido.entrega_lat),
+    entrega_lng: normalizarCoord(pedido.entrega_lng),
+    cliente_lat: normalizarCoord(clienteRaw?.latitud),
+    cliente_lng: normalizarCoord(clienteRaw?.longitud),
     extras_aplicados: extrasAplicados,
     extras_disponibles: extrasDisponibles,
     lealtad: LealtadService.construirInfoLealtadPublica(clienteData, {
@@ -259,10 +321,12 @@ async function toggleExtraEnRastreo(
   if (!body || typeof body !== 'object') {
     throw new HttpStatusError(400, 'Solicitud inválida.');
   }
-  const { extra_id, habilitado, direccion_entrega } = body as {
+  const { extra_id, habilitado, direccion_entrega, entrega_lat, entrega_lng } = body as {
     extra_id?: unknown;
     habilitado?: unknown;
     direccion_entrega?: unknown;
+    entrega_lat?: unknown;
+    entrega_lng?: unknown;
   };
   if (typeof extra_id !== 'string' || !UUID_RE.test(extra_id.trim())) {
     throw new HttpStatusError(400, 'El identificador del servicio extra es inválido.');
@@ -270,6 +334,8 @@ async function toggleExtraEnRastreo(
   if (typeof habilitado !== 'boolean') {
     throw new HttpStatusError(400, 'Debes indicar si deseas habilitar o deshabilitar el servicio extra.');
   }
+
+  const coordsBody = parsearCoordsBody(entrega_lat, entrega_lng);
 
   let direccionBody: string | null = null;
   if (direccion_entrega !== undefined && direccion_entrega !== null) {
@@ -294,6 +360,10 @@ async function toggleExtraEnRastreo(
     typeof clienteRaw?.direccion === 'string' && clienteRaw.direccion.trim()
       ? clienteRaw.direccion.trim()
       : null;
+  const clienteLat = normalizarCoord(clienteRaw?.latitud);
+  const clienteLng = normalizarCoord(clienteRaw?.longitud);
+  const pedidoLat = normalizarCoord(pedido.entrega_lat);
+  const pedidoLng = normalizarCoord(pedido.entrega_lng);
 
   const extrasActuales = normalizarExtrasAplicados(pedido.extras_aplicados);
   const kilosCol = Number(pedido.kilos_base);
@@ -319,49 +389,102 @@ async function toggleExtraEnRastreo(
   let deltaMonto = 0;
   let mensaje = '';
   let direccionFinal: string | null | undefined = undefined;
+  let latFinal: number | null | undefined = undefined;
+  let lngFinal: number | null | undefined = undefined;
 
   if (habilitado) {
     if (!extraCatalogo || !extraCatalogo.activo || !extraCatalogo.disponible_cliente) {
       throw new HttpStatusError(404, 'Este servicio extra no está disponible para clientes.');
     }
 
-    const direccionResuelta =
+    const latResuelta = coordsBody.provistas ? coordsBody.lat : (pedidoLat ?? clienteLat);
+    const lngResuelta = coordsBody.provistas ? coordsBody.lng : (pedidoLng ?? clienteLng);
+    const tieneCoordsResueltas = latResuelta !== null && lngResuelta !== null;
+
+    let direccionResuelta =
       direccionBody ??
       (typeof pedido.direccion_entrega === 'string' && pedido.direccion_entrega.trim()
         ? pedido.direccion_entrega.trim()
         : null) ??
       clienteDireccion;
 
-    if (extraCatalogo.requiere_direccion && !direccionResuelta) {
+    if (extraCatalogo.requiere_direccion && !direccionResuelta && tieneCoordsResueltas) {
+      direccionResuelta = 'Ubicación GPS compartida';
+    }
+
+    if (extraCatalogo.requiere_direccion && !direccionResuelta && !tieneCoordsResueltas) {
       throw new HttpStatusError(
         400,
-        'Por favor ingresa la dirección y referencias para el servicio a domicilio.'
+        'Por favor ingresa la dirección y referencias o comparte tu ubicación GPS para el servicio a domicilio.'
       );
     }
 
     const yaAplicado = extrasActuales.find((e) => e.id === extraId);
     if (yaAplicado) {
-      if (
+      const dirCambio =
         extraCatalogo.requiere_direccion &&
-        direccionBody &&
-        direccionBody !== (pedido.direccion_entrega ?? '').trim()
-      ) {
-        const { error: dirErr } = await supabaseAdmin
+        Boolean(direccionBody) &&
+        direccionBody !== (pedido.direccion_entrega ?? '').trim();
+      const coordsCambiaron =
+        extraCatalogo.requiere_direccion &&
+        coordsBody.provistas &&
+        (coordsBody.lat !== pedidoLat || coordsBody.lng !== pedidoLng);
+
+      if (dirCambio || coordsCambiaron) {
+        const patchPedido: Record<string, unknown> = {};
+        if (dirCambio) patchPedido.direccion_entrega = direccionBody;
+        if (coordsCambiaron) {
+          patchPedido.entrega_lat = coordsBody.lat;
+          patchPedido.entrega_lng = coordsBody.lng;
+        }
+        let { error: dirErr } = await supabaseAdmin
           .from('pedidos')
-          .update({ direccion_entrega: direccionBody })
+          .update(patchPedido)
           .eq('id', pedido.id)
           .eq('org_id', pedido.org_id);
+        if (dirErr && esErrorTablaOColumnaFaltante(dirErr)) {
+          const { entrega_lat: _gl, entrega_lng: _gg, ...sinGeo } = patchPedido;
+          if (Object.keys(sinGeo).length > 0) {
+            const retryDir = await supabaseAdmin
+              .from('pedidos')
+              .update(sinGeo)
+              .eq('id', pedido.id)
+              .eq('org_id', pedido.org_id);
+            dirErr = retryDir.error;
+          } else {
+            dirErr = null;
+          }
+        }
         if (dirErr && !esErrorTablaOColumnaFaltante(dirErr)) throw dirErr;
-        if (clienteRaw?.id && !clienteDireccion) {
-          await supabaseAdmin
-            .from('clientes')
-            .update({ direccion: direccionBody })
-            .eq('id', clienteRaw.id)
-            .eq('org_id', pedido.org_id);
+
+        if (clienteRaw?.id) {
+          const cliPatch: Record<string, unknown> = {};
+          if (dirCambio && !clienteDireccion && direccionBody) cliPatch.direccion = direccionBody;
+          if (coordsCambiaron && coordsBody.lat !== null && coordsBody.lng !== null && (clienteLat === null || clienteLng === null)) {
+            cliPatch.latitud = coordsBody.lat;
+            cliPatch.longitud = coordsBody.lng;
+            cliPatch.ubicacion_actualizada_at = new Date().toISOString();
+          }
+          if (Object.keys(cliPatch).length > 0) {
+            const { error: cliErr } = await supabaseAdmin
+              .from('clientes')
+              .update(cliPatch)
+              .eq('id', clienteRaw.id)
+              .eq('org_id', pedido.org_id);
+            if (cliErr && esErrorTablaOColumnaFaltante(cliErr) && 'direccion' in cliPatch) {
+              await supabaseAdmin
+                .from('clientes')
+                .update({ direccion: cliPatch.direccion })
+                .eq('id', clienteRaw.id)
+                .eq('org_id', pedido.org_id);
+            }
+          }
         }
         return {
           ok: true,
-          mensaje: 'Dirección de entrega actualizada.',
+          mensaje: coordsCambiaron && !dirCambio
+            ? 'Ubicación GPS de entrega actualizada.'
+            : 'Dirección de entrega actualizada.',
           detalle: await obtenerDetalleRastreo(orgId, folioNorm),
         };
       }
@@ -393,8 +516,14 @@ async function toggleExtraEnRastreo(
     };
     extrasNuevos = [...extrasActuales, nuevoExtra];
     deltaMonto = calc.monto;
-    if (extraCatalogo.requiere_direccion && direccionResuelta) {
-      direccionFinal = direccionResuelta;
+    if (extraCatalogo.requiere_direccion) {
+      if (direccionResuelta) {
+        direccionFinal = direccionResuelta;
+      }
+      if (tieneCoordsResueltas) {
+        latFinal = latResuelta;
+        lngFinal = lngResuelta;
+      }
     }
     mensaje = `Se agregó "${extraCatalogo.nombre}" (+$${calc.monto.toFixed(2)} MXN) a tu pedido.`;
   } else {
@@ -426,6 +555,8 @@ async function toggleExtraEnRastreo(
     });
     if (!sigueConDireccion && (existente.requiere_direccion || extraCatalogo?.requiere_direccion)) {
       direccionFinal = null;
+      latFinal = null;
+      lngFinal = null;
     }
 
     mensaje = `Se retiró "${existente.nombre}" de tu pedido.`;
@@ -451,6 +582,8 @@ async function toggleExtraEnRastreo(
     extras_aplicados: extrasNuevos,
     ...(kilosBase > 0 ? { kilos_base: kilosBase } : {}),
     ...(direccionFinal !== undefined ? { direccion_entrega: direccionFinal } : {}),
+    ...(latFinal !== undefined ? { entrega_lat: latFinal } : {}),
+    ...(lngFinal !== undefined ? { entrega_lng: lngFinal } : {}),
   };
 
   let { error: updateError } = await supabaseAdmin
@@ -459,14 +592,24 @@ async function toggleExtraEnRastreo(
     .eq('id', pedido.id)
     .eq('org_id', pedido.org_id);
 
-  if (updateError && esErrorTablaOColumnaFaltante(updateError) && 'direccion_entrega' in updatePayload) {
-    const { direccion_entrega: _d, ...sinDir } = updatePayload;
-    const retry = await supabaseAdmin
+  if (updateError && esErrorTablaOColumnaFaltante(updateError)) {
+    const { entrega_lat: _gl, entrega_lng: _gg, ...sinGeo } = updatePayload;
+    const retryGeo = await supabaseAdmin
       .from('pedidos')
-      .update(sinDir)
+      .update(sinGeo)
       .eq('id', pedido.id)
       .eq('org_id', pedido.org_id);
-    updateError = retry.error;
+    updateError = retryGeo.error;
+
+    if (updateError && esErrorTablaOColumnaFaltante(updateError) && 'direccion_entrega' in sinGeo) {
+      const { direccion_entrega: _d, ...sinDir } = sinGeo;
+      const retry = await supabaseAdmin
+        .from('pedidos')
+        .update(sinDir)
+        .eq('id', pedido.id)
+        .eq('org_id', pedido.org_id);
+      updateError = retry.error;
+    }
   }
 
   if (updateError) {
@@ -479,12 +622,34 @@ async function toggleExtraEnRastreo(
     throw updateError;
   }
 
-  if (direccionFinal && clienteRaw?.id && !clienteDireccion) {
-    await supabaseAdmin
-      .from('clientes')
-      .update({ direccion: direccionFinal })
-      .eq('id', clienteRaw.id)
-      .eq('org_id', pedido.org_id);
+  if (clienteRaw?.id) {
+    const cliPatch: Record<string, unknown> = {};
+    if (direccionFinal && direccionFinal !== 'Ubicación GPS compartida' && !clienteDireccion) {
+      cliPatch.direccion = direccionFinal;
+    }
+    if (
+      typeof latFinal === 'number' &&
+      typeof lngFinal === 'number' &&
+      (clienteLat === null || clienteLng === null)
+    ) {
+      cliPatch.latitud = latFinal;
+      cliPatch.longitud = lngFinal;
+      cliPatch.ubicacion_actualizada_at = new Date().toISOString();
+    }
+    if (Object.keys(cliPatch).length > 0) {
+      const { error: cliErr } = await supabaseAdmin
+        .from('clientes')
+        .update(cliPatch)
+        .eq('id', clienteRaw.id)
+        .eq('org_id', pedido.org_id);
+      if (cliErr && esErrorTablaOColumnaFaltante(cliErr) && 'direccion' in cliPatch) {
+        await supabaseAdmin
+          .from('clientes')
+          .update({ direccion: cliPatch.direccion })
+          .eq('id', clienteRaw.id)
+          .eq('org_id', pedido.org_id);
+      }
+    }
   }
 
   return {
