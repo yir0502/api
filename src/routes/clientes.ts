@@ -5,6 +5,7 @@ import { validateRequest } from '../lib/validate';
 import { ClienteSchema, ClienteUpdateSchema } from '../lib/schemas';
 import { asyncHandler } from '../lib/error';
 import { ClientesService } from '../services/clientes.service';
+import { GeocodingService } from '../services/geocoding.service';
 
 const r = Router();
 
@@ -22,6 +23,17 @@ r.get('/stats', asyncHandler(async (req: AuthedRequest, res: any) => {
   const org_id = req.org_id!;
   const stats = await ClientesService.obtenerEstadisticas(org_id);
   res.json(stats);
+}));
+
+// --- 2.4. GEOCODIFICACIÓN GRATUITA (Nominatim / Photon) ---
+r.get('/geocodificar', asyncHandler(async (req: AuthedRequest, res: any) => {
+  const org_id = req.org_id!;
+  const q = String(req.query.q ?? '').trim();
+  if (!q || q.length < 3) {
+    return res.status(400).json({ error: 'Ingresa una dirección de al menos 3 caracteres.' });
+  }
+  const result = await GeocodingService.geocodificarDireccion(org_id, q);
+  res.json(result);
 }));
 
 // --- 2.5. HISTORIAL COMPLETO DEL CLIENTE ---

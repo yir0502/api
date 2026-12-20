@@ -11,12 +11,14 @@ process.env.SUPABASE_ANON_KEY = 'dummy-anon-key';
 const supabaseMod = await import('../dist/lib/supabase.js');
 const clientesSvcMod = await import('../dist/services/clientes.service.js');
 const pedidosSvcMod = await import('../dist/services/pedidos.service.js');
+const geocodingSvcMod = await import('../dist/services/geocoding.service.js');
 const rastreoRouteMod = await import('../dist/routes/rastreo.js');
 const errorMod = await import('../dist/lib/error.js');
 
 const supabaseAdmin = supabaseMod.supabaseAdmin ?? supabaseMod.default.supabaseAdmin;
 const ClientesService = clientesSvcMod.ClientesService ?? clientesSvcMod.default.ClientesService;
 const PedidosService = pedidosSvcMod.PedidosService ?? pedidosSvcMod.default.PedidosService;
+const GeocodingService = geocodingSvcMod.GeocodingService ?? geocodingSvcMod.default.GeocodingService;
 const rastreoRouter = rastreoRouteMod.default?.default ?? rastreoRouteMod.default;
 const globalErrorHandler = errorMod.globalErrorHandler ?? errorMod.default.globalErrorHandler;
 
@@ -50,6 +52,7 @@ function createBuilder(tableName) {
     selectStr: '*',
     eqs: [],
     neqs: [],
+    notNulls: [],
     ins: [],
     ilikes: [],
     rangeArgs: null,
@@ -75,6 +78,7 @@ function createBuilder(tableName) {
     const matches = (row) =>
       s.eqs.every((f) => String(row[f.col] ?? '').toLowerCase() === String(f.val ?? '').toLowerCase()) &&
       s.neqs.every((f) => String(row[f.col] ?? '').toLowerCase() !== String(f.val ?? '').toLowerCase()) &&
+      s.notNulls.every((col) => row[col] !== null && row[col] !== undefined) &&
       s.ins.every((f) => f.vals.includes(row[f.col])) &&
       s.ilikes.every((f) => String(row[f.col] ?? '').toLowerCase() === String(f.val ?? '').toLowerCase());
 
@@ -135,6 +139,7 @@ function createBuilder(tableName) {
     select(str = '*') { s.selectStr = str; return b; },
     eq(col, val) { s.eqs.push({ col, val }); return b; },
     neq(col, val) { s.neqs.push({ col, val }); return b; },
+    not(col, op, val) { if (op === 'is' && val === null) s.notNulls.push(col); return b; },
     in(col, vals) { s.ins.push({ col, vals }); return b; },
     ilike(col, val) { s.ilikes.push({ col, val }); return b; },
     or() { return b; },
@@ -373,5 +378,75 @@ describe('Ubicación GPS en Clientes, Pedidos y Rastreo', () => {
     assert.equal(desactivar.body.detalle.direccion_entrega, null);
     assert.equal(desactivar.body.detalle.entrega_lat, null);
     assert.equal(desactivar.body.detalle.entrega_lng, null);
+  });
+
+  it('GeocodingService resuelve con Nominatim + viewbox + cache, cae a Photon y maneja fallos sin error', async () => {
+    const origFetch = globalThis.fetch;
+    GeocodingService.limpiarCache();
+    db.clientes.push({
+      id: 'cli-bias',
+      org_id: ORG_A,
+      nombre: 'Bias',
+      latitud: 17.55,
+      longitud: -99.5,
+    });
+
+    try {
+      const llamadas = [];
+      globalThis.fetch = async (url) => {
+        llamadas.push(String(url));
+        return {
+          ok: true,
+          json: async () => [
+            { lat: '17.5512349', lon: '-99.5012349', display_name: '6 Poniente 603, Chilpancingo, Guerrero' },
+          ],
+        };
+      };
+
+      const r1 = await GeocodingService.geocodificarDireccion(ORG_A, '6 poniente 603');
+      assert.equal(r1.encontrado, true);
+      assert.equal(r1.fuente, 'nominatim');
+      assert.equal(r1.lat, 17.551235);
+      assert.equal(r1.lng, -99.501235);
+      assert.ok(llamadas[0].includes('viewbox='));
+
+      // Segunda llamada usa caché (no repite fetch)
+      const r2 = await GeocodingService.geocodificarDireccion(ORG_A, '6 poniente 603');
+      assert.equal(r2.encontrado, true);
+      assert.equal(llamadas.length, 1);
+
+      // Si Nominatim devuelve [] cae a Photon
+      globalThis.fetch = async (url) => {
+        const s = String(url);
+        if (s.includes('nominatim')) {
+          return { ok: true, json: async () => [] };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            features: [
+              {
+                geometry: { coordinates: [-99.505, 17.555] },
+                properties: { countrycode: 'MX', street: 'Av. Juárez', housenumber: '12', city: 'Chilpancingo' },
+              },
+            ],
+          }),
+        };
+      };
+      const rPhoton = await GeocodingService.geocodificarDireccion(ORG_A, 'Av. Juárez 12');
+      assert.equal(rPhoton.encontrado, true);
+      assert.equal(rPhoton.fuente, 'photon');
+      assert.equal(rPhoton.lat, 17.555);
+      assert.equal(rPhoton.lng, -99.505);
+
+      // Si ambos fallan retorna { encontrado: false } sin lanzar excepción
+      globalThis.fetch = async () => {
+        throw new Error('Network error');
+      };
+      const rFail = await GeocodingService.geocodificarDireccion(ORG_A, 'calle inexistente 999');
+      assert.deepEqual(rFail, { encontrado: false });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
