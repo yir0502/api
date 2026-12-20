@@ -571,6 +571,105 @@ describe('Ubicación GPS en Clientes, Pedidos y Rastreo', () => {
       assert.equal(distEst.tipo, 'estimada');
       assert.ok(distEst.distancia_km > 2);
       assert.ok(distEst.tiempo_moto_min >= 4);
+
+      // No enviar lang=es a Photon y preservar número exterior en búsquedas locales
+      GeocodingService.limpiarCache();
+      db.sucursales = [{ id: 'suc-chi', org_id: ORG_A, nombre: 'Centro', activo: true, latitud: 17.595, longitud: -99.175 }];
+      const urlsSinLangEs = [];
+      globalThis.fetch = async (url) => {
+        const s = String(url);
+        urlsSinLangEs.push(s);
+        if (s.includes('photon.komoot.io/api')) {
+          const qParam = new URL(s).searchParams.get('q') || '';
+          if (qParam.includes('603')) {
+            // Simula Photon devolviendo Cholula (lejos) para "6 poniente 603"
+            return {
+              ok: true,
+              json: async () => ({
+                features: [
+                  {
+                    geometry: { coordinates: [-98.298, 19.054] },
+                    properties: {
+                      countrycode: 'MX',
+                      street: 'Calle 6 Poniente',
+                      housenumber: '603',
+                      city: 'San Andrés Cholula',
+                      state: 'Puebla',
+                    },
+                  },
+                ],
+              }),
+            };
+          }
+          if (qParam.toLowerCase() === '6 poniente') {
+            return {
+              ok: true,
+              json: async () => ({
+                features: [
+                  {
+                    geometry: { coordinates: [-99.181, 17.5964] },
+                    properties: {
+                      countrycode: 'MX',
+                      name: 'Calle 6 Poniente',
+                      city: 'Chilapa de Álvarez',
+                      state: 'Guerrero',
+                    },
+                  },
+                ],
+              }),
+            };
+          }
+          return { ok: true, json: async () => ({ features: [] }) };
+        }
+        if (s.includes('photon.komoot.io/reverse')) {
+          return {
+            ok: true,
+            json: async () => ({
+              features: [{ properties: { street: 'Prolongación 6 Poniente', city: 'Chilapa de Álvarez', state: 'Guerrero' } }],
+            }),
+          };
+        }
+        if (s.includes('nominatim.openstreetmap.org/search')) {
+          const qParam = new URL(s).searchParams.get('q') || '';
+          if (qParam.toLowerCase().includes('progreso')) {
+            return {
+              ok: true,
+              json: async () => [
+                {
+                  lat: '17.599765',
+                  lon: '-99.184935',
+                  address: {
+                    road: 'Calle Progreso',
+                    town: 'Chilapa de Álvarez',
+                    state: 'Guerrero',
+                  },
+                },
+              ],
+            };
+          }
+          return { ok: true, json: async () => [] };
+        }
+        return { ok: false, json: async () => ({}) };
+      };
+
+      const sug603 = await GeocodingService.sugerirDirecciones(ORG_A, '6 poniente 603');
+      assert.equal(sug603[0].titulo, 'Calle 6 Poniente 603');
+      assert.equal(sug603[0].direccion_completa, 'Calle 6 Poniente 603, Chilapa de Álvarez, Guerrero');
+
+      const sugProgreso = await GeocodingService.sugerirDirecciones(ORG_A, 'Calle Progreso 45, Chilapa');
+      assert.equal(sugProgreso[0].titulo, 'Calle Progreso 45');
+      assert.ok(sugProgreso[0].direccion_completa.startsWith('Calle Progreso 45,'));
+
+      const sugSinDuplicar = await GeocodingService.sugerirDirecciones(ORG_A, '6 poniente');
+      assert.equal(sugSinDuplicar[0].titulo, 'Calle 6 Poniente');
+      assert.equal(sugSinDuplicar[0].direccion_completa, 'Calle 6 Poniente, Chilapa de Álvarez, Guerrero');
+
+      await GeocodingService.obtenerDireccionPorCoordenadas(17.5966, -99.1779);
+      const urlsPhoton = urlsSinLangEs.filter((u) => u.includes('photon.komoot.io'));
+      assert.ok(urlsPhoton.length >= 2);
+      for (const u of urlsPhoton) {
+        assert.equal(u.includes('lang=es'), false, `No debe enviar lang=es a Photon: ${u}`);
+      }
     } finally {
       globalThis.fetch = origFetch;
     }

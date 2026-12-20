@@ -50,6 +50,227 @@ const VIEWBOX_DELTA = 0.35;
 const MOTO_FACTOR_URBANO = 1.32;
 const MOTO_VELOCIDAD_KMH = 26;
 const OSRM_MOTO_AJUSTE = 0.88;
+const LOCAL_RADIUS_KM = 50;
+
+const STREET_TYPE_WORDS = new Set([
+  'calle',
+  'av',
+  'avenida',
+  'priv',
+  'privada',
+  'blvd',
+  'boulevard',
+  'cerrada',
+  'andador',
+  'callejon',
+  'prol',
+  'prolongacion',
+  'manzana',
+  'mz',
+  'lote',
+  'lt',
+  'km',
+  'cp',
+  'no',
+  'num',
+]);
+
+const NON_LOCATION_WORDS = new Set([
+  'norte',
+  'sur',
+  'este',
+  'oeste',
+  'oriente',
+  'poniente',
+  'ote',
+  'pte',
+  'de',
+  'del',
+  'la',
+  'las',
+  'los',
+  'el',
+  'enero',
+  'febrero',
+  'marzo',
+  'abril',
+  'mayo',
+  'junio',
+  'julio',
+  'agosto',
+  'septiembre',
+  'octubre',
+  'noviembre',
+  'diciembre',
+]);
+
+function normalizarTextoGeo(texto: string): string {
+  return texto
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\./g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function limpiarPrefijoNumero(numeroRaw: string | null | undefined): string {
+  const limpio = String(numeroRaw ?? '').trim();
+  if (!limpio) return '';
+  if (/^(?:s\s*\/\s*n|sin\s+n[uú]mero)$/i.test(limpio)) return 'S/N';
+  return limpio.replace(/^(?:#|no\.?|n[uú]m\.?|n°)\s*/i, '').trim();
+}
+
+function parecePrefijoSoloVia(prefijo: string): boolean {
+  const tokens = normalizarTextoGeo(prefijo).split(' ').filter(Boolean);
+  if (tokens.length === 0) return true;
+  if (tokens.length === 1 && STREET_TYPE_WORDS.has(tokens[0])) return true;
+  const ultimo = tokens[tokens.length - 1];
+  if (ultimo === 'cp' || ultimo === 'km') return true;
+  return false;
+}
+
+function numeroYaEnReferencia(numero: string, calleParte: string, calleReferencia?: string | null): boolean {
+  if (!calleReferencia) return false;
+  const digitosBase = (numero.match(/^\d+/) || [''])[0];
+  if (!digitosBase) return false;
+  const refNorm = normalizarTextoGeo(calleReferencia);
+  const reRef = new RegExp(`(?<!\\d)${digitosBase}(?!\\d)`);
+  if (!reRef.test(refNorm)) return false;
+  const reParte = new RegExp(`(?<!\\d)${digitosBase}(?!\\d)`, 'g');
+  const ocurrencias = (calleParte.match(reParte) || []).length;
+  return ocurrencias <= 1;
+}
+
+export function extraerNumeroDomicilio(
+  texto: string | null | undefined,
+  calleReferencia?: string | null,
+  subtitulo?: string | null
+): { numero: string; sinNumero: string } | null {
+  const raw = String(texto ?? '').trim();
+  if (!raw || extraerCoordenadasDirectas(raw)) return null;
+
+  const comaIdx = raw.indexOf(',');
+  const calleParte = (comaIdx >= 0 ? raw.slice(0, comaIdx) : raw).trim();
+  const restoComas = comaIdx >= 0 ? raw.slice(comaIdx) : '';
+  if (!calleParte) return null;
+
+  // Regla 1: marcador explícito (#, No., Núm., Num., N°)
+  const reExplicito =
+    /(?:^|\s)((?:#|no\.?|n[uú]m\.?|n°)\s*(\d{1,5}[a-z]?(?:-[\da-z]+)?(?:\s+(?:bis|(?:int\.?|interior|depto\.?|dpto\.?|local|loc\.?|piso|lt\.?|lote)\s*[\da-z-]+))?))(?=$|\s|,)/i;
+  const mExp = calleParte.match(reExplicito);
+  if (mExp && mExp.index !== undefined) {
+    const antes = calleParte.slice(0, mExp.index).trim();
+    const antesNorm = normalizarTextoGeo(antes);
+    if (!/\b(?:cp|km)$/.test(antesNorm)) {
+      const numero = limpiarPrefijoNumero(mExp[2]);
+      if (numero && !numeroYaEnReferencia(numero, calleParte, calleReferencia)) {
+        const despues = calleParte.slice(mExp.index + mExp[0].length).trim();
+        const sinCalle = [antes, despues].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+        return { numero, sinNumero: `${sinCalle}${restoComas}`.trim() };
+      }
+      return null;
+    }
+  }
+
+  // Regla 2: S/N o sin número
+  const reSN = /(?:^|\s)(s\s*\/\s*n|sin\s+n[uú]mero)(?=$|\s|,)/i;
+  const mSn = calleParte.match(reSN);
+  if (mSn && mSn.index !== undefined) {
+    const antes = calleParte.slice(0, mSn.index).trim();
+    const despues = calleParte.slice(mSn.index + mSn[0].length).trim();
+    const sinCalle = [antes, despues].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+    return { numero: 'S/N', sinNumero: `${sinCalle}${restoComas}`.trim() };
+  }
+
+  // Regla 3: número al final de calleParte o antes de col./barrio/fracc./cp/subtítulo
+  const reFinal =
+    /^(.+?)\s+(\d{1,5}[a-z]?(?:-[\da-z]+)?(?:\s+(?:bis|(?:int\.?|interior|depto\.?|dpto\.?|local|loc\.?|piso|lt\.?|lote)\s*[\da-z-]+))?)$/i;
+  const mFinal = calleParte.match(reFinal);
+  if (mFinal) {
+    const antes = mFinal[1].trim();
+    const numero = limpiarPrefijoNumero(mFinal[2]);
+    if (!parecePrefijoSoloVia(antes) && !numeroYaEnReferencia(numero, calleParte, calleReferencia)) {
+      return { numero, sinNumero: `${antes}${restoComas}`.trim() };
+    }
+  }
+
+  const reIntermedio =
+    /^(.+?)\s+(\d{1,5}[a-z]?(?:-[\da-z]+)?(?:\s+(?:bis|(?:int\.?|interior|depto\.?|dpto\.?|local|loc\.?|piso|lt\.?|lote)\s*[\da-z-]+))?)\s+(.+)$/i;
+  const mInter = calleParte.match(reIntermedio);
+  if (mInter) {
+    const antes = mInter[1].trim();
+    const numero = limpiarPrefijoNumero(mInter[2]);
+    const despues = mInter[3].trim();
+    const primeraDespues = normalizarTextoGeo(despues.split(/\s+/)[0] || '');
+    const esColoniaOCp = /^(?:col|colonia|barrio|fracc|fraccionamiento|cp)$/.test(primeraDespues);
+    let esDeSubtitulo = false;
+    if (!esColoniaOCp && subtitulo && primeraDespues.length >= 3 && !NON_LOCATION_WORDS.has(primeraDespues)) {
+      const subTokens = new Set(normalizarTextoGeo(subtitulo).split(/[\s,]+/).filter(Boolean));
+      esDeSubtitulo = subTokens.has(primeraDespues);
+    }
+    if (
+      (esColoniaOCp || esDeSubtitulo) &&
+      !parecePrefijoSoloVia(antes) &&
+      !numeroYaEnReferencia(numero, calleParte, calleReferencia)
+    ) {
+      return { numero, sinNumero: `${antes} ${despues}${restoComas}`.trim() };
+    }
+  }
+
+  return null;
+}
+
+export function aplicarNumeroADireccion(direccion: string, numeroRaw: string | null | undefined): string {
+  const dir = String(direccion ?? '').trim();
+  const num = limpiarPrefijoNumero(numeroRaw);
+  if (!dir || !num) return dir.slice(0, 240);
+
+  const comaIdx = dir.indexOf(',');
+  const calleParte = (comaIdx >= 0 ? dir.slice(0, comaIdx) : dir).trim();
+  const restoComas = comaIdx >= 0 ? dir.slice(comaIdx) : '';
+  if (!calleParte) return dir.slice(0, 240);
+
+  const calleNorm = normalizarTextoGeo(calleParte).replace(/#\s*/g, '').replace(/\bno\s+/g, '');
+  const numNorm = normalizarTextoGeo(num).replace(/#\s*/g, '').replace(/\bno\s+/g, '');
+  const esc = numNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const reExiste = new RegExp(`(?:^|\\s)${esc}(?:$|\\s)`);
+  if (reExiste.test(calleNorm)) {
+    return dir.slice(0, 240);
+  }
+  return `${calleParte} ${num}${restoComas}`.trim().slice(0, 240);
+}
+
+interface PhotonFeature {
+  geometry?: { coordinates?: [number, number] };
+  properties?: {
+    countrycode?: string;
+    name?: string;
+    street?: string;
+    housenumber?: string;
+    district?: string;
+    locality?: string;
+    city?: string;
+    county?: string;
+    state?: string;
+  };
+}
+
+interface NominatimItem {
+  lat?: string;
+  lon?: string;
+  display_name?: string;
+  address?: Record<string, string | undefined>;
+}
+
+function queryMencionaLugar(query: string, textoLugar: string): boolean {
+  const qNorm = normalizarTextoGeo(query);
+  const partes = textoLugar
+    .split(',')
+    .map((p) => normalizarTextoGeo(p))
+    .filter((p) => p.length >= 4 && p !== 'mexico');
+  return partes.some((p) => qNorm.includes(p));
+}
 
 const geocodingCache = new Map<string, CacheEntry>();
 const sugerenciasCache = new Map<string, { expiresAt: number; result: DireccionSugerencia[] }>();
@@ -222,6 +443,56 @@ async function obtenerCentroideOrg(orgId: string): Promise<{ lat: number; lng: n
   return obtenerCentroideTabla('clientes', orgId);
 }
 
+async function fetchPhotonFeatures(
+  q: string,
+  centroide: { lat: number; lng: number } | null,
+  limit: number
+): Promise<PhotonFeature[]> {
+  const photonParams = new URLSearchParams({
+    q,
+    limit: String(limit),
+  });
+  if (centroide) {
+    photonParams.set('lat', String(centroide.lat));
+    photonParams.set('lon', String(centroide.lng));
+  }
+  const data = await fetchJsonConTimeout<{ features?: PhotonFeature[] }>(
+    `https://photon.komoot.io/api/?${photonParams.toString()}`,
+    { 'User-Agent': USER_AGENT }
+  );
+  return Array.isArray(data?.features) ? data!.features : [];
+}
+
+async function fetchNominatimItems(
+  q: string,
+  centroide: { lat: number; lng: number } | null,
+  limit: number
+): Promise<NominatimItem[]> {
+  const nomParams = new URLSearchParams({
+    format: 'jsonv2',
+    limit: String(limit),
+    countrycodes: 'mx',
+    addressdetails: '1',
+    q,
+  });
+  if (centroide) {
+    const left = Math.max(-180, centroide.lng - VIEWBOX_DELTA).toFixed(4);
+    const top = Math.min(90, centroide.lat + VIEWBOX_DELTA).toFixed(4);
+    const right = Math.min(180, centroide.lng + VIEWBOX_DELTA).toFixed(4);
+    const bottom = Math.max(-90, centroide.lat - VIEWBOX_DELTA).toFixed(4);
+    nomParams.set('viewbox', `${left},${top},${right},${bottom}`);
+    nomParams.set('bounded', '0');
+  }
+  const data = await fetchJsonConTimeout<NominatimItem[]>(
+    `https://nominatim.openstreetmap.org/search?${nomParams.toString()}`,
+    {
+      'User-Agent': USER_AGENT,
+      'Accept-Language': 'es-MX,es;q=0.9',
+    }
+  );
+  return Array.isArray(data) ? data : [];
+}
+
 export class GeocodingService {
   static limpiarCache(): void {
     geocodingCache.clear();
@@ -271,106 +542,139 @@ export class GeocodingService {
     }
 
     const centroide = await obtenerCentroideOrg(orgId);
+    const numDetectado = extraerNumeroDomicilio(limpia);
 
-    // 1. OpenStreetMap Nominatim (gratuito, sin API key)
-    const nomParams = new URLSearchParams({
-      format: 'jsonv2',
-      limit: '3',
-      countrycodes: 'mx',
-      addressdetails: '0',
-      q: limpia,
-    });
-    if (centroide) {
-      const left = Math.max(-180, centroide.lng - VIEWBOX_DELTA).toFixed(4);
-      const top = Math.min(90, centroide.lat + VIEWBOX_DELTA).toFixed(4);
-      const right = Math.min(180, centroide.lng + VIEWBOX_DELTA).toFixed(4);
-      const bottom = Math.max(-90, centroide.lat - VIEWBOX_DELTA).toFixed(4);
-      nomParams.set('viewbox', `${left},${top},${right},${bottom}`);
-      nomParams.set('bounded', '0');
+    interface GeoCandidato {
+      lat: number;
+      lng: number;
+      etiqueta: string;
+      lugar: string;
+      fuente: 'nominatim' | 'photon';
+      tieneNumeroNativo: boolean;
     }
 
-    const nomData = await fetchJsonConTimeout<Array<{ lat?: string; lon?: string; display_name?: string }>>(
-      `https://nominatim.openstreetmap.org/search?${nomParams.toString()}`,
-      {
-        'User-Agent': USER_AGENT,
-        'Accept-Language': 'es-MX,es;q=0.9',
-      }
-    );
-
-    if (Array.isArray(nomData) && nomData.length > 0) {
-      const primero = nomData[0];
-      const lat = Number(primero?.lat);
-      const lng = Number(primero?.lon);
-      if (coordsValidas(lat, lng)) {
-        const res: GeocodingResult = {
-          encontrado: true,
-          lat: redondearCoord(lat),
-          lng: redondearCoord(lng),
-          etiqueta: typeof primero?.display_name === 'string' ? primero.display_name : limpia,
-          aproximado: true,
-          fuente: 'nominatim',
-        };
-        guardarEnCache(cacheKey, res);
-        return res;
-      }
-    }
-
-    // 2. Fallback gratuito: Photon (Komoot)
-    const photonParams = new URLSearchParams({
-      q: limpia,
-      limit: '3',
-      lang: 'es',
-    });
-    if (centroide) {
-      photonParams.set('lat', String(centroide.lat));
-      photonParams.set('lon', String(centroide.lng));
-    }
-
-    const photonData = await fetchJsonConTimeout<{
-      features?: Array<{
-        geometry?: { coordinates?: [number, number] };
-        properties?: {
-          countrycode?: string;
-          name?: string;
-          street?: string;
-          housenumber?: string;
-          city?: string;
-          state?: string;
-        };
-      }>;
-    }>(`https://photon.komoot.io/api/?${photonParams.toString()}`, {
-      'User-Agent': USER_AGENT,
-    });
-
-    const features = Array.isArray(photonData?.features) ? photonData.features : [];
-    const preferida =
-      features.find((f) => String(f?.properties?.countrycode || '').toUpperCase() === 'MX') ??
-      features[0];
-
-    if (preferida?.geometry?.coordinates && preferida.geometry.coordinates.length >= 2) {
-      const lng = Number(preferida.geometry.coordinates[0]);
-      const lat = Number(preferida.geometry.coordinates[1]);
-      if (coordsValidas(lat, lng)) {
-        const p = preferida.properties || {};
-        const etiqueta = [
-          [p.street, p.housenumber].filter(Boolean).join(' ') || p.name,
-          p.city,
-          p.state,
-        ]
+    const candidatos: GeoCandidato[] = [];
+    const mapearNominatim = (items: NominatimItem[]) => {
+      for (const item of items) {
+        const lat = Number(item?.lat);
+        const lng = Number(item?.lon);
+        if (!coordsValidas(lat, lng)) continue;
+        const addr = item.address || {};
+        const etiquetaBase = typeof item?.display_name === 'string' ? item.display_name : limpia;
+        const lugar = [addr.city, addr.town, addr.village, addr.municipality, addr.county, addr.state]
           .filter(Boolean)
-          .join(', ') || limpia;
-
-        const res: GeocodingResult = {
-          encontrado: true,
+          .join(', ');
+        const tieneNumeroNativo = Boolean(addr.house_number);
+        const calleRef = addr.road || addr.pedestrian || etiquetaBase.split(',')[0] || '';
+        const numParaItem = !tieneNumeroNativo
+          ? extraerNumeroDomicilio(limpia, calleRef, lugar)
+          : null;
+        const etiqueta = numParaItem
+          ? aplicarNumeroADireccion(etiquetaBase, numParaItem.numero)
+          : etiquetaBase;
+        candidatos.push({
           lat: redondearCoord(lat),
           lng: redondearCoord(lng),
           etiqueta,
-          aproximado: true,
-          fuente: 'photon',
-        };
-        guardarEnCache(cacheKey, res);
-        return res;
+          lugar,
+          fuente: 'nominatim',
+          tieneNumeroNativo,
+        });
       }
+    };
+
+    const mapearPhoton = (features: PhotonFeature[]) => {
+      const featuresMx = features.filter(
+        (f) => String(f?.properties?.countrycode || '').toUpperCase() === 'MX'
+      );
+      const lista = featuresMx.length > 0 ? featuresMx : features;
+      for (const f of lista) {
+        const coords = f?.geometry?.coordinates;
+        if (!coords || coords.length < 2) continue;
+        const lng = Number(coords[0]);
+        const lat = Number(coords[1]);
+        if (!coordsValidas(lat, lng)) continue;
+        const p = f.properties || {};
+        const tituloBase = [p.street, p.housenumber].filter(Boolean).join(' ').trim() || p.name || limpia;
+        const lugar = [p.city || p.county, p.state].filter(Boolean).join(', ');
+        const tieneNumeroNativo = Boolean(p.housenumber);
+        const numParaItem = !tieneNumeroNativo
+          ? extraerNumeroDomicilio(limpia, tituloBase, lugar)
+          : null;
+        const titulo = numParaItem ? aplicarNumeroADireccion(tituloBase, numParaItem.numero) : tituloBase;
+        const etiqueta = [titulo, p.city || p.county, p.state].filter(Boolean).join(', ') || limpia;
+        candidatos.push({
+          lat: redondearCoord(lat),
+          lng: redondearCoord(lng),
+          etiqueta,
+          lugar,
+          fuente: 'photon',
+          tieneNumeroNativo,
+        });
+      }
+    };
+
+    const hayLocal = () =>
+      Boolean(
+        centroide &&
+          candidatos.some((c) => haversineKm(centroide.lat, centroide.lng, c.lat, c.lng) <= LOCAL_RADIUS_KM)
+      );
+
+    // 1. OpenStreetMap Nominatim (gratuito, sin API key)
+    mapearNominatim(await fetchNominatimItems(limpia, centroide, 3));
+
+    const primerLejanoSolicitado =
+      candidatos.length > 0 &&
+      centroide !== null &&
+      haversineKm(centroide.lat, centroide.lng, candidatos[0].lat, candidatos[0].lng) > LOCAL_RADIUS_KM &&
+      queryMencionaLugar(limpia, candidatos[0].lugar || candidatos[0].etiqueta);
+
+    // 2. Fallback gratuito: Photon (Komoot) sin lang=es (solo soporta default, de, en, fr)
+    if (candidatos.length === 0 || (centroide && numDetectado && !hayLocal() && !primerLejanoSolicitado)) {
+      mapearPhoton(await fetchPhotonFeatures(limpia, centroide, 3));
+    }
+
+    // 3. Si incluye número exterior y no hubo coincidencia local, reintentar sin número conservándolo en la etiqueta
+    if (
+      centroide &&
+      numDetectado &&
+      numDetectado.sinNumero.length >= 3 &&
+      !hayLocal() &&
+      !primerLejanoSolicitado
+    ) {
+      mapearPhoton(await fetchPhotonFeatures(numDetectado.sinNumero, centroide, 3));
+      if (!hayLocal()) {
+        mapearNominatim(await fetchNominatimItems(numDetectado.sinNumero, centroide, 3));
+      }
+    }
+
+    if (candidatos.length > 0) {
+      let elegido = candidatos[0];
+      if (centroide && !primerLejanoSolicitado) {
+        const locales = candidatos
+          .filter((c) => haversineKm(centroide.lat, centroide.lng, c.lat, c.lng) <= LOCAL_RADIUS_KM)
+          .sort((a, b) => {
+            if (a.tieneNumeroNativo !== b.tieneNumeroNativo) return a.tieneNumeroNativo ? -1 : 1;
+            return (
+              haversineKm(centroide.lat, centroide.lng, a.lat, a.lng) -
+              haversineKm(centroide.lat, centroide.lng, b.lat, b.lng)
+            );
+          });
+        if (locales.length > 0) {
+          elegido = locales[0];
+        }
+      }
+
+      const res: GeocodingResult = {
+        encontrado: true,
+        lat: elegido.lat,
+        lng: elegido.lng,
+        etiqueta: elegido.etiqueta,
+        aproximado: true,
+        fuente: elegido.fuente,
+      };
+      guardarEnCache(cacheKey, res);
+      return res;
     }
 
     const notFound: GeocodingResult = { encontrado: false };
@@ -401,126 +705,155 @@ export class GeocodingService {
       return cached.result;
     }
 
-    const resultados: DireccionSugerencia[] = [];
+    interface SugerenciaInterna extends DireccionSugerencia {
+      tieneNumeroNativo: boolean;
+      distanciaKm: number;
+    }
+
+    const resultados: SugerenciaInterna[] = [];
     const vistos = new Set<string>();
-    const agregar = (item: DireccionSugerencia) => {
+    const numDetectado = extraerNumeroDomicilio(limpia);
+
+    const agregar = (item: SugerenciaInterna) => {
       const k = `${item.direccion_completa.toLowerCase()}|${item.lat.toFixed(4)},${item.lng.toFixed(4)}`;
       if (vistos.has(k)) return;
       vistos.add(k);
       resultados.push(item);
     };
 
-    // 1. Photon (Komoot) optimizado para autocompletado
-    const photonParams = new URLSearchParams({
-      q: limpia,
-      limit: '6',
-      lang: 'es',
-    });
-    if (centroide) {
-      photonParams.set('lat', String(centroide.lat));
-      photonParams.set('lon', String(centroide.lng));
-    }
+    const agregarDesdePhoton = (features: PhotonFeature[]) => {
+      const featuresMx = features.filter(
+        (f) => String(f?.properties?.countrycode || '').toUpperCase() === 'MX'
+      );
+      const listaPhoton = featuresMx.length > 0 ? featuresMx : features;
 
-    const photonData = await fetchJsonConTimeout<{
-      features?: Array<{
-        geometry?: { coordinates?: [number, number] };
-        properties?: {
-          countrycode?: string;
-          name?: string;
-          street?: string;
-          housenumber?: string;
-          district?: string;
-          locality?: string;
-          city?: string;
-          county?: string;
-          state?: string;
-        };
-      }>;
-    }>(`https://photon.komoot.io/api/?${photonParams.toString()}`, { 'User-Agent': USER_AGENT });
+      for (const f of listaPhoton) {
+        const coords = f?.geometry?.coordinates;
+        if (!coords || coords.length < 2) continue;
+        const lng = Number(coords[0]);
+        const lat = Number(coords[1]);
+        if (!coordsValidas(lat, lng)) continue;
 
-    const features = Array.isArray(photonData?.features) ? photonData.features : [];
-    const featuresMx = features.filter((f) => String(f?.properties?.countrycode || '').toUpperCase() === 'MX');
-    const listaPhoton = featuresMx.length > 0 ? featuresMx : features;
+        const p = f.properties || {};
+        const calle = [p.street, p.housenumber].filter(Boolean).join(' ').trim();
+        const tituloBase = calle || p.name || limpia;
+        const subParts = [p.district || p.locality, p.city || p.county, p.state].filter(Boolean);
+        const subtitulo = Array.from(new Set(subParts)).join(', ');
+        const tieneNumeroNativo = Boolean(p.housenumber);
+        const numParaItem = !tieneNumeroNativo
+          ? extraerNumeroDomicilio(limpia, tituloBase, subtitulo)
+          : null;
+        const titulo = numParaItem
+          ? aplicarNumeroADireccion(tituloBase, numParaItem.numero)
+          : tituloBase;
+        const dirBase = [titulo, subtitulo].filter(Boolean).join(', ');
+        const direccionCompleta = (
+          numParaItem ? aplicarNumeroADireccion(dirBase, numParaItem.numero) : dirBase
+        ).slice(0, 240);
 
-    for (const f of listaPhoton) {
-      const coords = f?.geometry?.coordinates;
-      if (!coords || coords.length < 2) continue;
-      const lng = Number(coords[0]);
-      const lat = Number(coords[1]);
-      if (!coordsValidas(lat, lng)) continue;
-
-      const p = f.properties || {};
-      const calle = [p.street, p.housenumber].filter(Boolean).join(' ').trim();
-      const titulo = calle || p.name || limpia;
-      const subParts = [p.district || p.locality, p.city || p.county, p.state].filter(Boolean);
-      const subtitulo = Array.from(new Set(subParts)).join(', ');
-      const direccionCompleta = [titulo, subtitulo].filter(Boolean).join(', ');
-      agregar({
-        titulo,
-        subtitulo,
-        direccion_completa: direccionCompleta.slice(0, 240),
-        lat: redondearCoord(lat),
-        lng: redondearCoord(lng),
-        fuente: 'photon',
-      });
-    }
-
-    // 2. Fallback: Nominatim si Photon no devolvio opciones
-    if (resultados.length === 0) {
-      const nomParams = new URLSearchParams({
-        format: 'jsonv2',
-        limit: '5',
-        countrycodes: 'mx',
-        addressdetails: '1',
-        q: limpia,
-      });
-      if (centroide) {
-        const left = Math.max(-180, centroide.lng - VIEWBOX_DELTA).toFixed(4);
-        const top = Math.min(90, centroide.lat + VIEWBOX_DELTA).toFixed(4);
-        const right = Math.min(180, centroide.lng + VIEWBOX_DELTA).toFixed(4);
-        const bottom = Math.max(-90, centroide.lat - VIEWBOX_DELTA).toFixed(4);
-        nomParams.set('viewbox', `${left},${top},${right},${bottom}`);
-        nomParams.set('bounded', '0');
+        const latR = redondearCoord(lat);
+        const lngR = redondearCoord(lng);
+        agregar({
+          titulo,
+          subtitulo,
+          direccion_completa: direccionCompleta,
+          lat: latR,
+          lng: lngR,
+          fuente: 'photon',
+          tieneNumeroNativo,
+          distanciaKm: centroide ? haversineKm(centroide.lat, centroide.lng, latR, lngR) : 0,
+        });
       }
+    };
 
-      const nomData = await fetchJsonConTimeout<
-        Array<{
-          lat?: string;
-          lon?: string;
-          display_name?: string;
-          address?: Record<string, string | undefined>;
-        }>
-      >(`https://nominatim.openstreetmap.org/search?${nomParams.toString()}`, {
-        'User-Agent': USER_AGENT,
-        'Accept-Language': 'es-MX,es;q=0.9',
-      });
-
-      for (const item of Array.isArray(nomData) ? nomData : []) {
+    const agregarDesdeNominatim = (items: NominatimItem[]) => {
+      for (const item of items) {
         const lat = Number(item?.lat);
         const lng = Number(item?.lon);
         if (!coordsValidas(lat, lng)) continue;
         const addr = item.address || {};
         const calle = [addr.road || addr.pedestrian, addr.house_number].filter(Boolean).join(' ').trim();
-        const titulo = calle || addr.neighbourhood || addr.suburb || (item.display_name || limpia).split(',')[0].trim();
+        const tituloBase =
+          calle ||
+          addr.neighbourhood ||
+          addr.suburb ||
+          (item.display_name || limpia).split(',')[0].trim();
         const subParts = [
           addr.neighbourhood || addr.suburb,
           addr.city || addr.town || addr.village || addr.municipality || addr.county,
           addr.state,
-        ].filter((v): v is string => Boolean(v && v !== titulo));
+        ].filter((v): v is string => Boolean(v && v !== tituloBase));
         const subtitulo = Array.from(new Set(subParts)).join(', ');
-        const direccionCompleta = ([titulo, subtitulo].filter(Boolean).join(', ') || item.display_name || limpia).slice(0, 240);
+        const tieneNumeroNativo = Boolean(addr.house_number);
+        const numParaItem = !tieneNumeroNativo
+          ? extraerNumeroDomicilio(limpia, tituloBase, subtitulo)
+          : null;
+        const titulo = numParaItem
+          ? aplicarNumeroADireccion(tituloBase, numParaItem.numero)
+          : tituloBase;
+        const dirBase = [titulo, subtitulo].filter(Boolean).join(', ') || item.display_name || limpia;
+        const direccionCompleta = (
+          numParaItem ? aplicarNumeroADireccion(dirBase, numParaItem.numero) : dirBase
+        ).slice(0, 240);
+
+        const latR = redondearCoord(lat);
+        const lngR = redondearCoord(lng);
         agregar({
           titulo,
           subtitulo,
           direccion_completa: direccionCompleta,
-          lat: redondearCoord(lat),
-          lng: redondearCoord(lng),
+          lat: latR,
+          lng: lngR,
           fuente: 'nominatim',
+          tieneNumeroNativo,
+          distanciaKm: centroide ? haversineKm(centroide.lat, centroide.lng, latR, lngR) : 0,
         });
+      }
+    };
+
+    const hayLocal = () =>
+      Boolean(centroide && resultados.some((r) => r.distanciaKm <= LOCAL_RADIUS_KM));
+
+    // 1. Photon (Komoot) optimizado para autocompletado (sin lang=es)
+    agregarDesdePhoton(await fetchPhotonFeatures(limpia, centroide, 6));
+
+    // Si incluye número exterior y faltan coincidencias locales, consultar sin número preservándolo
+    if (
+      numDetectado &&
+      numDetectado.sinNumero.length >= 3 &&
+      ((centroide && !hayLocal()) || resultados.length < 3)
+    ) {
+      agregarDesdePhoton(await fetchPhotonFeatures(numDetectado.sinNumero, centroide, 6));
+    }
+
+    // 2. Fallback: Nominatim si Photon no devolvió opciones (o faltan opciones locales)
+    if (resultados.length === 0 || (centroide && numDetectado && !hayLocal())) {
+      agregarDesdeNominatim(await fetchNominatimItems(limpia, centroide, 5));
+      if (numDetectado && numDetectado.sinNumero.length >= 3 && (resultados.length === 0 || (centroide && !hayLocal()))) {
+        agregarDesdeNominatim(await fetchNominatimItems(numDetectado.sinNumero, centroide, 5));
       }
     }
 
-    const finalRes = resultados.slice(0, 5);
+    if (centroide && resultados.length > 1) {
+      resultados.sort((a, b) => {
+        const aLocal = a.distanciaKm <= LOCAL_RADIUS_KM;
+        const bLocal = b.distanciaKm <= LOCAL_RADIUS_KM;
+        if (aLocal !== bLocal) return aLocal ? -1 : 1;
+        if (a.tieneNumeroNativo !== b.tieneNumeroNativo) return a.tieneNumeroNativo ? -1 : 1;
+        return a.distanciaKm - b.distanciaKm;
+      });
+    }
+
+    const finalRes: DireccionSugerencia[] = resultados
+      .slice(0, 5)
+      .map(({ titulo, subtitulo, direccion_completa, lat, lng, fuente }) => ({
+        titulo,
+        subtitulo,
+        direccion_completa,
+        lat,
+        lng,
+        fuente,
+      }));
     guardarEnMapaCache(sugerenciasCache, cacheKey, finalRes, SUGERENCIAS_CACHE_TTL_MS);
     return finalRes;
   }
@@ -574,7 +907,7 @@ export class GeocodingService {
           state?: string;
         };
       }>;
-    }>(`https://photon.komoot.io/reverse?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}&lang=es`, {
+    }>(`https://photon.komoot.io/reverse?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}`, {
       'User-Agent': USER_AGENT,
     });
 
